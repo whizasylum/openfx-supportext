@@ -892,6 +892,10 @@ Transform3x3Plugin::getPrefilterRoIExpansion(double time,
             const OfxPointD r = ofxsFilterPrefilterFelineReach(filter, wx, wy);
             px = r.x - prefilterRadius;
             py = r.y - prefilterRadius;
+        } else if (downscale == eFilterDownscaleRows) {
+            // the filter of one axis is centred on a line that moves by up to the reach of the other filter
+            // (ofxsFilterInterpolate2DRows), and the table rounds the widths
+            px = py = prefilterRadius * (wx + wy - 1.) + 1.;
         }
         if (hostTransform) {
             // the footprint of M H, bounded in upstream pixels, may fall short of that of H by about
