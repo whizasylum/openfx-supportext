@@ -2101,6 +2101,45 @@ ofxsFilterInterpolate2DPrefilter(double fx,
 // table by round(64 / w) entries per pixel.
 constexpr int kOfxsFilterRowsTable = 64;
 
+// The table of a filter for ofxsFilterInterpolate2DRows(): its kernel at entry / 64 pixels from the sample.
+// The truncated kernels of the sinc-based filters do not sum to 1 over the taps of an image that is not
+// scaled (one pixel apart). Nuke corrects its table for it, and so does this one: the entry within half a
+// pixel of the sample (-32 < entry <= 32) is 1 minus the other entries one pixel apart (measured on Nuke 15.2
+// with Lanczos4, Lanczos6 and Sinc4: the weights are its, to 5 decimals). The other filters sum to 1 as they
+// are. The table is built at the first use.
+template <FilterEnum filter>
+double
+ofxsFilterRowsKernel(int entry)
+{
+    constexpr int N = kOfxsFilterRowsTable;
+    constexpr int R = 3; // the largest radius (Lanczos6)
+    struct Table
+    {
+        double k[2 * R * N + 1];
+
+        Table()
+        {
+            for (int e = -R * N; e <= R * N; ++e) {
+                k[e + R * N] = ofxsFilterKernel(filter, (double)e / N);
+            }
+            if ( (filter == eFilterLanczos4) || (filter == eFilterLanczos6) || (filter == eFilterSinc4) ) {
+                for (int e = -N / 2 + 1; e <= N / 2; ++e) {
+                    double others = 0.;
+                    for (int j = -R; j <= R; ++j) {
+                        if ( (j != 0) && (std::abs(e + j * N) <= R * N) ) {
+                            others += k[e + j * N + R * N];
+                        }
+                    }
+                    k[e + R * N] = 1. - others;
+                }
+            }
+        }
+    };
+    static const Table table;
+
+    return (std::abs(entry) <= R * N) ? table.k[entry + R * N] : 0.;
+}
+
 // The taps of ofxsFilterInterpolate2DRows() along one axis, as ofxsFilterPrefilterTaps() but for the table:
 // the kernel widened by w (clamped by the caller, see ofxsFilterPrefilterClampWidth) at the source coordinate
 // f. Some of the weights may be 0.
@@ -2122,7 +2161,7 @@ ofxsFilterRowsTaps(double f,
     double sum = 0.;
     for (int i = 0; i < n; ++i) {
         const double entry = std::floor( (i1 + i + 0.5 - f) * entries + 0.5 );
-        taps->k[i] = ofxsFilterKernel(filter, entry / kOfxsFilterRowsTable);
+        taps->k[i] = (std::abs(entry) <= 3. * kOfxsFilterRowsTable) ? ofxsFilterRowsKernel<filter>( (int)entry ) : 0.;
         sum += taps->k[i];
     }
     taps->first = i1;
