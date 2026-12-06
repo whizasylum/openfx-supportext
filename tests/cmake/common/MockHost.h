@@ -8,17 +8,21 @@
 #ifndef SX_TEST_MOCKHOST_H
 #define SX_TEST_MOCKHOST_H
 
+#include <algorithm>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "ofxCore.h"
 #include "ofxImageEffect.h"
 #include "ofxInteract.h"
+#include "ofxMultiThread.h"
 #include "ofxParam.h"
 #include "ofxProperty.h"
 #include "ofxsSupportPrivate.h"
@@ -82,9 +86,12 @@ inline OfxStatus propSetPointer(OfxPropertySetHandle h, const char* n, int i, vo
 inline OfxStatus propSetString(OfxPropertySetHandle h, const char* n, int i, const char* v) { return setProp(props(h)->s, n, i, std::string(v ? v : "")); }
 inline OfxStatus propSetDouble(OfxPropertySetHandle h, const char* n, int i, double v) { return setProp(props(h)->d, n, i, v); }
 inline OfxStatus propSetInt(OfxPropertySetHandle h, const char* n, int i, int v) { return setProp(props(h)->i, n, i, v); }
+// The N setters set every value: the property then has c values (a variable-dimension property, such as a
+// Choice param's options, can shrink, to 0 with ChoiceParam::resetOptions())
 inline OfxStatus
 propSetPointerN(OfxPropertySetHandle h, const char* n, int c, void* const* v)
 {
+    props(h)->p[n].resize( (std::max)(c, 0) );
     for (int k = 0; k < c; ++k) {
         propSetPointer(h, n, k, v[k]);
     }
@@ -95,6 +102,7 @@ propSetPointerN(OfxPropertySetHandle h, const char* n, int c, void* const* v)
 inline OfxStatus
 propSetStringN(OfxPropertySetHandle h, const char* n, int c, const char* const* v)
 {
+    props(h)->s[n].resize( (std::max)(c, 0) );
     for (int k = 0; k < c; ++k) {
         propSetString(h, n, k, v[k]);
     }
@@ -105,6 +113,7 @@ propSetStringN(OfxPropertySetHandle h, const char* n, int c, const char* const* 
 inline OfxStatus
 propSetDoubleN(OfxPropertySetHandle h, const char* n, int c, const double* v)
 {
+    props(h)->d[n].resize( (std::max)(c, 0) );
     for (int k = 0; k < c; ++k) {
         propSetDouble(h, n, k, v[k]);
     }
@@ -115,6 +124,7 @@ propSetDoubleN(OfxPropertySetHandle h, const char* n, int c, const double* v)
 inline OfxStatus
 propSetIntN(OfxPropertySetHandle h, const char* n, int c, const int* v)
 {
+    props(h)->i[n].resize( (std::max)(c, 0) );
     for (int k = 0; k < c; ++k) {
         propSetInt(h, n, k, v[k]);
     }
@@ -238,6 +248,9 @@ struct Param
     std::string type;
     std::vector<double> value;
     std::string str; // a String param's value
+    std::vector<double> keys; // its key times, in increasing order
+    std::vector<double> rate; // per unit of time, added to the value at times other than 0 (empty: constant; the integer
+                              // types, Boolean and Choice too, truncate the sum)
     Props props;
 };
 
@@ -304,9 +317,9 @@ param(OfxParamHandle h)
     return reinterpret_cast<Param*>(h);
 }
 
-// the value of p into the pointers of ap (paramGetValue's variadic arguments)
+// the value of p at time into the pointers of ap (paramGetValue's variadic arguments)
 inline OfxStatus
-getValueV(Param* p, va_list ap)
+getValueV(Param* p, double time, va_list ap)
 {
     if (p->type == kOfxParamTypeString) {
         *va_arg(ap, const char**) = p->str.c_str();
@@ -318,10 +331,11 @@ getValueV(Param* p, va_list ap)
         return kOfxStatErrBadHandle;
     }
     for (int k = 0; k < n; ++k) {
+        const double v = p->value[k] + ( (k < (int)p->rate.size()) ? p->rate[k] * time : 0. );
         if ( isIntType(p->type) ) {
-            *va_arg(ap, int*) = (int)p->value[k];
+            *va_arg(ap, int*) = (int)v;
         } else {
-            *va_arg(ap, double*) = p->value[k];
+            *va_arg(ap, double*) = v;
         }
     }
 
@@ -395,7 +409,7 @@ paramGetValue(OfxParamHandle h, ...)
 {
     va_list ap;
     va_start(ap, h);
-    const OfxStatus st = getValueV(param(h), ap);
+    const OfxStatus st = getValueV(param(h), 0., ap);
     va_end(ap);
 
     return st;
@@ -406,7 +420,7 @@ paramGetValueAtTime(OfxParamHandle h, OfxTime time, ...)
 {
     va_list ap;
     va_start(ap, time);
-    const OfxStatus st = getValueV(param(h), ap);
+    const OfxStatus st = getValueV(param(h), time, ap);
     va_end(ap);
 
     return st;
@@ -435,9 +449,20 @@ paramSetValueAtTime(OfxParamHandle h, OfxTime time, ...)
 }
 
 inline OfxStatus
-paramGetNumKeys(OfxParamHandle, unsigned int* n)
+paramGetNumKeys(OfxParamHandle h, unsigned int* n)
 {
-    *n = 0; // no animation
+    *n = (unsigned int)param(h)->keys.size(); // none: no animation
+
+    return kOfxStatOK;
+}
+
+inline OfxStatus
+paramGetKeyTime(OfxParamHandle h, unsigned int nthKey, OfxTime* time)
+{
+    if ( nthKey >= param(h)->keys.size() ) {
+        return kOfxStatErrBadIndex;
+    }
+    *time = param(h)->keys[nthKey];
 
     return kOfxStatOK;
 }
@@ -630,6 +655,7 @@ install()
     prs.paramSetValue = paramSetValue;
     prs.paramSetValueAtTime = paramSetValueAtTime;
     prs.paramGetNumKeys = paramGetNumKeys;
+    prs.paramGetKeyTime = paramGetKeyTime;
     prs.paramEditBegin = paramEditBegin;
     prs.paramEditEnd = paramEditEnd;
 
@@ -652,6 +678,62 @@ install()
     OFX::Private::gEffectSuite = &es;
     OFX::Private::gInteractSuite = &is;
     OFX::gHostDescriptionHasInit = true;
+}
+
+/// An opt-in host thread suite: after setThreads(n) (n > 0), the Support library's multiThread() runs
+/// its function on n std::threads, as a host would, and getNumCPUs() is n; setThreads(0) removes it (the
+/// default: the Support library then calls the function once, in the calling thread). The mutexes are
+/// recursive, as the OFX mutexes are.
+namespace Threads {
+inline unsigned&
+count()
+{
+    static unsigned n = 0;
+
+    return n;
+}
+
+inline thread_local unsigned tIndex = 0;
+inline thread_local int tSpawned = 0;
+
+inline OfxStatus
+multiThread(OfxThreadFunctionV1 func,
+            unsigned int nThreads,
+            void* arg)
+{
+    std::vector<std::thread> threads;
+    for (unsigned i = 1; i < nThreads; ++i) {
+        threads.emplace_back([=] {
+            tIndex = i;
+            tSpawned = 1;
+            func(i, nThreads, arg);
+        });
+    }
+    func(0, nThreads, arg);
+    for (std::thread& t : threads) {
+        t.join();
+    }
+
+    return kOfxStatOK;
+}
+
+inline OfxStatus numCPUs(unsigned int* n) { *n = count(); return kOfxStatOK; }
+inline OfxStatus index(unsigned int* i) { *i = tIndex; return kOfxStatOK; }
+inline int isSpawned() { return tSpawned; }
+inline OfxStatus mutexCreate(OfxMutexHandle* m, int) { *m = (OfxMutexHandle)new std::recursive_mutex; return kOfxStatOK; }
+inline OfxStatus mutexDestroy(const OfxMutexHandle m) { delete (std::recursive_mutex*)m; return kOfxStatOK; }
+inline OfxStatus mutexLock(const OfxMutexHandle m) { ( (std::recursive_mutex*)m )->lock(); return kOfxStatOK; }
+inline OfxStatus mutexUnLock(const OfxMutexHandle m) { ( (std::recursive_mutex*)m )->unlock(); return kOfxStatOK; }
+inline OfxStatus mutexTryLock(const OfxMutexHandle m) { return ( (std::recursive_mutex*)m )->try_lock() ? kOfxStatOK : kOfxStatFailed; }
+} // namespace Threads
+
+inline void
+setThreads(unsigned n)
+{
+    static OfxMultiThreadSuiteV1 ts = { Threads::multiThread, Threads::numCPUs, Threads::index, Threads::isSpawned, Threads::mutexCreate,
+                                        Threads::mutexDestroy, Threads::mutexLock, Threads::mutexUnLock, Threads::mutexTryLock };
+    Threads::count() = n;
+    OFX::Private::gThreadSuite = (n > 0) ? &ts : NULL;
 }
 } // namespace SxMock
 

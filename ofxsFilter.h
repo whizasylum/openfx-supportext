@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "ofxsImageEffect.h"
+#include "ofxsChoiceToEnum.h"
 #include "ofxsMacros.h" // OFXS_PI
 #include "ofxsMatrix2D.h" // Matrix3x3
 
@@ -76,11 +77,12 @@ enum FilterDownscaleEnum
 };
 
 // Whether a Downscale Filtering value (kParamFilterDownscale) is a FilterDownscaleEnum: check it before the
-// cast, as ofxsFilterIsValid (a corrupt project, a buggy host, an option of a later version)
+// cast, as ofxsFilterIsValid (a corrupt project, a buggy host, an option of a later version).
+// ofxsChoiceToEnum(value, eFilterDownscaleRows) checks and converts in one call.
 constexpr bool
 ofxsFilterDownscaleIsValid(int value)
 {
-    return (eFilterDownscaleOff <= value) && (value <= eFilterDownscaleRows);
+    return ofxsChoiceToEnum(value, eFilterDownscaleRows).has_value();
 }
 
 // The options a plug-in describes: Off, Exact and Feline, or only Off and Exact (Reformat, whose transform is
@@ -110,10 +112,11 @@ enum FilterEnum
 
 // Whether a Filter parameter's value (kParamFilterType) is a FilterEnum: check it before the cast, since
 // casting an int outside the enum's range to FilterEnum is undefined (a corrupt project, a buggy host, #306).
+// ofxsChoiceToEnum(value, eFilterSinc4) checks and converts in one call.
 constexpr bool
 ofxsFilterIsValid(int filter)
 {
-    return (eFilterImpulse <= filter) && (filter <= eFilterSinc4);
+    return ofxsChoiceToEnum(filter, eFilterSinc4).has_value();
 }
 
 // Which filters a Filter parameter lists (ofxsFilterDescribeParamsInterpolate2D): the sinc-based ones
@@ -164,8 +167,8 @@ ofxsFilterDispatchClamp(bool clamp,
 //   the sinc-based filters, which it doesn't list, render as Cubic and are not instantiated;
 // - a value outside FilterEnum calls nothing.
 // Returns whether fn was called: if not, the render must fail with an error message rather than leave its
-// output unwritten (Transform3x3Plugin::render, #306). The caller checks the param's int with
-// ofxsFilterIsValid before casting it to FilterEnum.
+// output unwritten (Transform3x3Plugin::render, #306). The caller converts the param's int to
+// FilterEnum with ofxsChoiceToEnum, or checks it with ofxsFilterIsValid before the cast.
 template <FilterSetEnum filterSet, class Fn>
 [[nodiscard]] bool
 ofxsFilterDispatch(FilterEnum filter,
@@ -348,19 +351,6 @@ ofxsFilterDescribeParamDownscale(OFX::ImageEffectDescriptor &desc,
     }
 }
 
-// Transitional source compatibility, until openfx-misc bumps SupportExt (openfx-misc#493; remove it then):
-// openfx-misc master's Reformat still calls the Prefilter Downscaling checkbox's helper. It now describes the
-// Downscale Filtering choice, with all its options: defaultValue true (the checkbox on) is Exact, false is
-// Off, the checkbox's off.
-inline
-void
-ofxsFilterDescribeParamPrefilter(OFX::ImageEffectDescriptor &desc,
-                                 OFX::PageParamDescriptor *page,
-                                 bool defaultValue = false)
-{
-    ofxsFilterDescribeParamDownscale(desc, page, defaultValue ? eFilterDownscaleExact : eFilterDownscaleOff);
-}
-
 /*
    Maple code to compute the filters.
 
@@ -411,6 +401,21 @@ ofxsFilterDescribeParamPrefilter(OFX::ImageEffectDescriptor &desc,
    collect(subs({B=3/2,C=-1/4},R(d)),d);
    collect(subs({B=3/2,C=-1/4},R0(d)),d);
  */
+// Four doubles in one vector, for the 4 channels of a float RGBA pixel in ofxsFilterInterpolate2D: the 1D filters
+// below take it as their sample type, and compute each lane with the same expression as a double, so with the same
+// roundings and the same fused multiply-adds (#303 stage 3). functional_vector_identity compares it with the
+// per-channel doubles, with the compiler's default contraction and with -ffp-contract=fast. Enabled with clang, and
+// with GCC on aarch64 and on x86 with AVX (without AVX, GCC passes these 32-byte vectors differently and notes it,
+// -Wpsabi), but not on Windows (MinGW, Cygwin), whose GCC doesn't align the stack for 32-byte vectors (GCC bug
+// 54412). MSVC, which has no vector extensions, GCC on Windows and GCC on x86 without AVX keep the per-channel
+// doubles, as does any build with OFXS_FILTER_NO_D4 defined (functional_vector_identity's scalar build).
+#if !defined(OFXS_FILTER_NO_D4) && \
+    ( defined(__clang__) || \
+      ( defined(__GNUC__) && !defined(_WIN32) && !defined(__CYGWIN__) && ( defined(__aarch64__) || defined(__AVX__) ) ) )
+#define OFXS_FILTER_HAS_D4 1
+typedef double OfxsFilterD4 __attribute__( (vector_size(4 * sizeof(double))) );
+#endif
+
 inline double
 ofxsFilterClampVal(double I,
                    double Ic,
@@ -429,23 +434,54 @@ ofxsFilterClampVal(double I,
     return I;
 }
 
+// The sample types of the 1D filters below (and their 2D versions): double, and OfxsFilterD4 where it exists. A
+// float or integer sample is not converted to double by a template, so it is refused instead of computed in
+// its own type.
+template <class T>
+struct OfxsFilterSample : std::false_type {};
+template <>
+struct OfxsFilterSample<double> : std::true_type {};
+#ifdef OFXS_FILTER_HAS_D4
+template <>
+struct OfxsFilterSample<OfxsFilterD4> : std::true_type {};
+#endif
+
+#ifdef OFXS_FILTER_HAS_D4
+// ofxsFilterClampVal per lane
+inline OfxsFilterD4
+ofxsFilterClampVal(OfxsFilterD4 I,
+                   OfxsFilterD4 Ic,
+                   OfxsFilterD4 In)
+{
+    for (int c = 0; c < 4; ++c) {
+        I[c] = ofxsFilterClampVal(I[c], Ic[c], In[c]);
+    }
+
+    return I;
+}
+#endif
+
+template <class T>
 inline
-double
-ofxsFilterLinear(double Ic,
-                 double In,
+T
+ofxsFilterLinear(T Ic,
+                 T In,
                  double d)
 {
+    static_assert(OfxsFilterSample<T>::value, "the samples are double or OfxsFilterD4");
     return Ic + d * (In - Ic);
 }
 
+template <class T>
 inline
-double
-ofxsFilterCubic(double Ic,
-                double In,
+T
+ofxsFilterCubic(T Ic,
+                T In,
                 double d,
                 bool clamp)
 {
-    double I = Ic + d * d * ( (-3 * Ic + 3 * In ) + d * (2 * Ic - 2 * In ) );
+    static_assert(OfxsFilterSample<T>::value, "the samples are double or OfxsFilterD4");
+    T I = Ic + d * d * ( (-3 * Ic + 3 * In ) + d * (2 * Ic - 2 * In ) );
 
     if (clamp) {
         I = ofxsFilterClampVal(I, Ic, In);
@@ -454,16 +490,18 @@ ofxsFilterCubic(double Ic,
     return I;
 }
 
+template <class T>
 inline
-double
-ofxsFilterKeys(double Ip,
-               double Ic,
-               double In,
-               double Ia,
+T
+ofxsFilterKeys(T Ip,
+               T Ic,
+               T In,
+               T Ia,
                double d,
                bool clamp)
 {
-    double I = Ic  + d * ( (-Ip + In ) + d * ( (2 * Ip - 5 * Ic + 4 * In - Ia ) + d * (-Ip + 3 * Ic - 3 * In + Ia ) ) ) / 2;
+    static_assert(OfxsFilterSample<T>::value, "the samples are double or OfxsFilterD4");
+    T I = Ic  + d * ( (-Ip + In ) + d * ( (2 * Ip - 5 * Ic + 4 * In - Ia ) + d * (-Ip + 3 * Ic - 3 * In + Ia ) ) ) / 2;
 
     if (clamp) {
         I = ofxsFilterClampVal(I, Ic, In);
@@ -472,16 +510,18 @@ ofxsFilterKeys(double Ip,
     return I;
 }
 
+template <class T>
 inline
-double
-ofxsFilterSimon(double Ip,
-                double Ic,
-                double In,
-                double Ia,
+T
+ofxsFilterSimon(T Ip,
+                T Ic,
+                T In,
+                T Ia,
                 double d,
                 bool clamp)
 {
-    double I = Ic  + d * ( (-3 * Ip + 3 * In ) + d * ( (6 * Ip - 9 * Ic + 6 * In - 3 * Ia ) + d * (-3 * Ip + 5 * Ic - 5 * In + 3 * Ia ) ) ) / 4;
+    static_assert(OfxsFilterSample<T>::value, "the samples are double or OfxsFilterD4");
+    T I = Ic  + d * ( (-3 * Ip + 3 * In ) + d * ( (6 * Ip - 9 * Ic + 6 * In - 3 * Ia ) + d * (-3 * Ip + 5 * Ic - 5 * In + 3 * Ia ) ) ) / 4;
 
     if (clamp) {
         I = ofxsFilterClampVal(I, Ic, In);
@@ -490,16 +530,18 @@ ofxsFilterSimon(double Ip,
     return I;
 }
 
+template <class T>
 inline
-double
-ofxsFilterRifman(double Ip,
-                 double Ic,
-                 double In,
-                 double Ia,
+T
+ofxsFilterRifman(T Ip,
+                 T Ic,
+                 T In,
+                 T Ia,
                  double d,
                  bool clamp)
 {
-    double I = Ic  + d * ( (-Ip + In ) + d * ( (2 * Ip - 2 * Ic + In - Ia ) + d * (-Ip + Ic - In + Ia ) ) );
+    static_assert(OfxsFilterSample<T>::value, "the samples are double or OfxsFilterD4");
+    T I = Ic  + d * ( (-Ip + In ) + d * ( (2 * Ip - 2 * Ic + In - Ia ) + d * (-Ip + Ic - In + Ia ) ) );
 
     if (clamp) {
         I = ofxsFilterClampVal(I, Ic, In);
@@ -508,16 +550,18 @@ ofxsFilterRifman(double Ip,
     return I;
 }
 
+template <class T>
 inline
-double
-ofxsFilterMitchell(double Ip,
-                   double Ic,
-                   double In,
-                   double Ia,
+T
+ofxsFilterMitchell(T Ip,
+                   T Ic,
+                   T In,
+                   T Ia,
                    double d,
                    bool clamp)
 {
-    double I = ( Ip + 16 * Ic + In + d * ( (-9 * Ip + 9 * In ) + d * ( (15 * Ip - 36 * Ic + 27 * In - 6 * Ia ) + d * (-7 * Ip + 21 * Ic - 21 * In + 7 * Ia ) ) ) ) / 18;
+    static_assert(OfxsFilterSample<T>::value, "the samples are double or OfxsFilterD4");
+    T I = ( Ip + 16 * Ic + In + d * ( (-9 * Ip + 9 * In ) + d * ( (15 * Ip - 36 * Ic + 27 * In - 6 * Ia ) + d * (-7 * Ip + 21 * Ic - 21 * In + 7 * Ia ) ) ) ) / 18;
 
     if (clamp) {
         I = ofxsFilterClampVal(I, Ic, In);
@@ -526,31 +570,35 @@ ofxsFilterMitchell(double Ip,
     return I;
 }
 
+template <class T>
 inline
-double
-ofxsFilterParzen(double Ip,
-                 double Ic,
-                 double In,
-                 double Ia,
+T
+ofxsFilterParzen(T Ip,
+                 T Ic,
+                 T In,
+                 T Ia,
                  double d,
                  bool /*clamp*/)
 {
-    double I = ( Ip + 4 * Ic + In + d * ( (-3 * Ip + 3 * In ) + d * ( (3 * Ip - 6 * Ic + 3 * In ) + d * (-Ip + 3 * Ic - 3 * In + Ia ) ) ) ) / 6;
+    static_assert(OfxsFilterSample<T>::value, "the samples are double or OfxsFilterD4");
+    T I = ( Ip + 4 * Ic + In + d * ( (-3 * Ip + 3 * In ) + d * ( (3 * Ip - 6 * Ic + 3 * In ) + d * (-Ip + 3 * Ic - 3 * In + Ia ) ) ) ) / 6;
 
     // clamp is not necessary for Parzen
     return I;
 }
 
+template <class T>
 inline
-double
-ofxsFilterNotch(double Ip,
-                double Ic,
-                double In,
-                double Ia,
+T
+ofxsFilterNotch(T Ip,
+                T Ic,
+                T In,
+                T Ia,
                 double d,
                 bool /*clamp*/)
 {
-    double I = ( Ip + 2 * Ic + In + d * ( (-2 * Ip + 2 * In ) + d * ( (Ip - Ic - In + Ia ) ) ) ) / 4;
+    static_assert(OfxsFilterSample<T>::value, "the samples are double or OfxsFilterD4");
+    T I = ( Ip + 2 * Ic + In + d * ( (-2 * Ip + 2 * In ) + d * ( (Ip - Ic - In + Ia ) ) ) ) / 4;
 
     // clamp is not necessary for Notch
     return I;
@@ -1009,15 +1057,16 @@ ofxsFilterResize2d(const PIX* a, // pointer to the first sample of line 0 (not t
 /////////////////////////////////////////////////
 
 
-#define OFXS_APPLY4(f, j) double I ## j = f(Ip ## j, Ic ## j, In ## j, Ia ## j, dx, clamp)
+#define OFXS_APPLY4(f, j) T I ## j = f(Ip ## j, Ic ## j, In ## j, Ia ## j, dx, clamp)
 
 #define OFXS_CUBIC2D(f)                                      \
+    template <class T>                                      \
     inline                                           \
-    double                                                  \
-    f ## 2D (double Ipp, double Icp, double Inp, double Iap, \
-             double Ipc, double Icc, double Inc, double Iac, \
-             double Ipn, double Icn, double Inn, double Ian, \
-             double Ipa, double Ica, double Ina, double Iaa, \
+    T                                                       \
+    f ## 2D (T Ipp, T Icp, T Inp, T Iap, \
+             T Ipc, T Icc, T Inc, T Iac, \
+             T Ipn, T Icn, T Inn, T Ian, \
+             T Ipa, T Ica, T Ina, T Iaa, \
              double dx, double dy, bool clamp)               \
     {                                                       \
         OFXS_APPLY4(f, p); OFXS_APPLY4(f, c); OFXS_APPLY4(f, n); OFXS_APPLY4(f, a); \
@@ -1033,6 +1082,15 @@ OFXS_CUBIC2D(ofxsFilterNotch);
 
 #undef OFXS_CUBIC2D
 #undef OFXS_APPLY4
+
+#ifdef OFXS_FILTER_HAS_D4
+// The 4 samples of a float RGBA pixel (NULL: outside the image, zeros) as one vector
+inline OfxsFilterD4
+ofxsFilterLoadD4(const float* p)
+{
+    return p ? OfxsFilterD4{ p[0], p[1], p[2], p[3] } : OfxsFilterD4{ 0., 0., 0., 0. };
+}
+#endif
 
 template <class PIX>
 PIX
@@ -1060,6 +1118,21 @@ ofxsFloorToPixel(double v)
     return (f >= 2147483645.) ? 2147483645 : -2147483647;
 }
 
+// The pixel that contains the source position v, for the nearest-pixel filters (Impulse, and Box where it
+// magnifies): pixel i covers [i, i+1). A position within 1e-9 pixel of a pixel edge is taken as on the
+// edge: the rounding of the transform (e.g. a pixel aspect ratio of 16/15 that is not exact in a double)
+// would otherwise put an exact tie on either side, e.g. 23.999999999999996 instead of 24 for a rotation
+// by 90 degrees (openfx-misc#492). The tolerance is absolute, in pixels: the spacing of doubles is below it
+// up to |v| = 2^23 (about 8e6), which covers image coordinates; don't reuse it for larger values, where it
+// would snap nothing but exact integers.
+inline int
+ofxsNearestPixel(double v)
+{
+    const double r = std::round(v);
+
+    return ofxsFloorToPixel( (std::abs(v - r) < 1e-9) ? r : v ); // NaN and infinities: unchanged
+}
+
 #define OFXS_CLAMPXY(m) \
     m ## x = (std::max)( srcImg->getBounds().x1, (std::min)(m ## x, srcImg->getBounds().x2 - 1) ); \
     m ## y = (std::max)( srcImg->getBounds().y1, (std::min)(m ## y, srcImg->getBounds().y2 - 1) )
@@ -1071,6 +1144,11 @@ ofxsFloorToPixel(double v)
 #define OFXS_GETPIX4(i)  OFXS_GETPIX(i, p); OFXS_GETPIX(i, c); OFXS_GETPIX(i, n); OFXS_GETPIX(i, a);
 
 #define OFXS_GETI4(i)    OFXS_GETI(i, p); OFXS_GETI(i, c); OFXS_GETI(i, n); OFXS_GETI(i, a);
+
+// the 4 channels of a float RGBA tap at once (OfxsFilterD4)
+#define OFXS_GETV(i, j)   const OfxsFilterD4 I ## i ## j = ofxsFilterLoadD4(P ## i ## j)
+
+#define OFXS_GETV4(i)    OFXS_GETV(i, p); OFXS_GETV(i, c); OFXS_GETV(i, n); OFXS_GETV(i, a);
 
 
 #define OFXS_I44         Ipp, Icp, Inp, Iap, \
@@ -1133,6 +1211,34 @@ ofxsFilterInterpolate2DSinc(double fx,
 
         return false;
     }
+#ifdef OFXS_FILTER_HAS_D4
+    if constexpr ( std::is_same<PIX, float>::value && (nComponents == 4) ) {
+        // float RGBA: the 4 channels at once (OfxsFilterD4), the same arithmetic per channel
+        OfxsFilterD4 row[N];
+        for (int j = 0; j < N; ++j) {
+            OfxsFilterD4 I = { 0., 0., 0., 0. };
+            for (int i = 0; i < N; ++i) {
+                I += wx[i] * ofxsFilterLoadD4(P[j][i]);
+            }
+            if (clamp) {
+                I = ofxsFilterClampVal( I, ofxsFilterLoadD4(P[j][R - 1]), ofxsFilterLoadD4(P[j][R]) );
+            }
+            row[j] = I;
+        }
+        OfxsFilterD4 I = { 0., 0., 0., 0. };
+        for (int j = 0; j < N; ++j) {
+            I += wy[j] * row[j];
+        }
+        if (clamp) {
+            I = ofxsFilterClampVal(I, row[R - 1], row[R]);
+        }
+        for (int c = 0; c < 4; ++c) {
+            tmpPix[c] = (float)I[c];
+        }
+
+        return true;
+    }
+#endif
     for (int c = 0; c < nComponents; ++c) {
         double row[N];
         for (int j = 0; j < N; ++j) {
@@ -1186,8 +1292,8 @@ ofxsFilterInterpolate2D(double fx,
     case eFilterBox: {
         ///nearest neighboor
         // the center of pixel (0,0) has coordinates (0.5,0.5)
-        int mx = ofxsFloorToPixel(fx);     // don't add 0.5
-        int my = ofxsFloorToPixel(fy);     // don't add 0.5
+        int mx = ofxsNearestPixel(fx);     // don't add 0.5
+        int my = ofxsNearestPixel(fy);     // don't add 0.5
 
         if (!blackOutside) {
             OFXS_CLAMPXY(m);
@@ -1222,6 +1328,29 @@ ofxsFilterInterpolate2D(double fx,
         const double dy = (std::max)( 0., (std::min)(fy - 0.5 - cy, 1.) );
 
         OFXS_GETPIX(c, c); OFXS_GETPIX(n, c); OFXS_GETPIX(c, n); OFXS_GETPIX(n, n);
+#ifdef OFXS_FILTER_HAS_D4
+        if constexpr ( std::is_same<PIX, float>::value && (nComponents == 4) ) {
+            // float RGBA: the 4 channels at once (OfxsFilterD4), the same arithmetic per channel
+            if (Pcc || Pnc || Pcn || Pnn) {
+                OFXS_GETV(c, c); OFXS_GETV(n, c); OFXS_GETV(c, n); OFXS_GETV(n, n);
+                OfxsFilterD4 I;
+                if constexpr (filter == eFilterBilinear) {
+                    I = ofxsFilterLinear(ofxsFilterLinear(Icc, Inc, dx), ofxsFilterLinear(Icn, Inn, dx), dy);
+                } else {
+                    I = ofxsFilterCubic(ofxsFilterCubic(Icc, Inc, dx, clamp), ofxsFilterCubic(Icn, Inn, dx, clamp), dy, clamp);
+                }
+                for (int c = 0; c < 4; ++c) {
+                    tmpPix[c] = (float)I[c];
+                }
+            } else {
+                for (int c = 0; c < nComponents; ++c) {
+                    tmpPix[c] = 0;
+                }
+                inside = false;
+            }
+            break;
+        }
+#endif
         if (Pcc || Pnc || Pcn || Pnn) {
             for (int c = 0; c < nComponents; ++c) {
                 OFXS_GETI(c, c); OFXS_GETI(n, c); OFXS_GETI(c, n); OFXS_GETI(n, n);
@@ -1272,6 +1401,37 @@ ofxsFilterInterpolate2D(double fx,
         const double dy = (std::max)( 0., (std::min)(fy - 0.5 - cy, 1.) );
 
         OFXS_GETPIX4(p); OFXS_GETPIX4(c); OFXS_GETPIX4(n); OFXS_GETPIX4(a);
+#ifdef OFXS_FILTER_HAS_D4
+        if constexpr ( std::is_same<PIX, float>::value && (nComponents == 4) ) {
+            // float RGBA: the 4 channels at once (OfxsFilterD4), the same arithmetic per channel
+            if (Ppp || Pcp || Pnp || Pap || Ppc || Pcc || Pnc || Pac || Ppn || Pcn || Pnn || Pan || Ppa || Pca || Pna || Paa) {
+                OFXS_GETV4(p); OFXS_GETV4(c); OFXS_GETV4(n); OFXS_GETV4(a);
+                OfxsFilterD4 I;
+                if constexpr (filter == eFilterKeys) {
+                    I = ofxsFilterKeys2D(OFXS_I44, dx, dy, clamp);
+                } else if constexpr (filter == eFilterSimon) {
+                    I = ofxsFilterSimon2D(OFXS_I44, dx, dy, clamp);
+                } else if constexpr (filter == eFilterRifman) {
+                    I = ofxsFilterRifman2D(OFXS_I44, dx, dy, clamp);
+                } else if constexpr (filter == eFilterMitchell) {
+                    I = ofxsFilterMitchell2D(OFXS_I44, dx, dy, clamp);
+                } else if constexpr (filter == eFilterParzen) {
+                    I = ofxsFilterParzen2D(OFXS_I44, dx, dy, false);
+                } else {
+                    I = ofxsFilterNotch2D(OFXS_I44, dx, dy, false);
+                }
+                for (int c = 0; c < 4; ++c) {
+                    tmpPix[c] = (float)I[c];
+                }
+            } else {
+                for (int c = 0; c < nComponents; ++c) {
+                    tmpPix[c] = 0;
+                }
+                inside = false;
+            }
+            break;
+        }
+#endif
         if (Ppp || Pcp || Pnp || Pap || Ppc || Pcc || Pnc || Pac || Ppn || Pcn || Pnn || Pan || Ppa || Pca || Pna || Paa) {
             for (int c = 0; c < nComponents; ++c) {
                 //double Ipp = get(Ppp,c);, etc.
@@ -1988,10 +2148,11 @@ ofxsFilterPrefilterSum(const OfxsFilterPrefilterTaps& tx,
                 acc[c] += ky[j] * (r0[c] + r1[c]);
             }
             if (clamp) {
-                for (int i = 0; i < nx * nComponents; ++i) {
-                    const int c = i % nComponents;
-                    vmin[c] = (std::min)(vmin[c], (double)p[i]);
-                    vmax[c] = (std::max)(vmax[c], (double)p[i]);
+                for (int i = 0; i < nx; ++i) {
+                    for (int c = 0; c < nComponents; ++c) {
+                        vmin[c] = (std::min)(vmin[c], (double)p[i * nComponents + c]);
+                        vmax[c] = (std::max)(vmax[c], (double)p[i * nComponents + c]);
+                    }
                 }
             }
         }
@@ -3558,61 +3719,75 @@ private:
         }
     }
 
-    // H(x, y) = sum_m g(m) S(x - N + m, y), for x in [_x1, _x1 + _w) and y in [_y1 - N, _y1 + _h + N)
+    // H(x, y) = sum_m g(m) S(x - N + m, y), for x in [_x1, _x1 + _w) and y in [_y1 - N, _y1 + _h + N): the cached
+    // value inline, the computation (computeH) out of line
     const float* valueH(int x,
                         int y)
     {
         const size_t k = (size_t)(y - _y1 + _g.N) * _w + (x - _x1);
+
+        return (_Hs[k] == _stamp) ? &_Hv[k * nComponents] : computeH(x, y, k);
+    }
+
+    NEVER_INLINE const float* computeH(int x,
+                                       int y,
+                                       size_t k)
+    {
         float* v = &_Hv[k * nComponents];
-        if (_Hs[k] != _stamp) {
-            _Hs[k] = _stamp;
-            double acc[nComponents];
-            for (int c = 0; c < nComponents; ++c) {
-                acc[c] = 0.;
-            }
-            const int row = ofxsFilterFelineTap(y, _blackOutside, _bounds.y1, _bounds.y2, _rod.y1, _rod.y2);
-            if (row >= 0) {
-                const PIX* p = (const PIX*)( (const char*)_srcImg->getPixelData() + (std::ptrdiff_t)row * _srcImg->getRowBytes() );
-                const int* cols = &_cols[x - _x1];
-                for (int m = 0; m <= 2 * _g.N; ++m) {
-                    if (cols[m] < 0) {
-                        continue;
-                    }
-                    const PIX* q = p + (size_t)cols[m] * nComponents;
-                    for (int c = 0; c < nComponents; ++c) {
-                        acc[c] += _g.k[m] * q[c];
-                    }
+        _Hs[k] = _stamp;
+        double acc[nComponents];
+        for (int c = 0; c < nComponents; ++c) {
+            acc[c] = 0.;
+        }
+        const int row = ofxsFilterFelineTap(y, _blackOutside, _bounds.y1, _bounds.y2, _rod.y1, _rod.y2);
+        if (row >= 0) {
+            const PIX* p = (const PIX*)( (const char*)_srcImg->getPixelData() + (std::ptrdiff_t)row * _srcImg->getRowBytes() );
+            const int* cols = &_cols[x - _x1];
+            for (int m = 0; m <= 2 * _g.N; ++m) {
+                if (cols[m] < 0) {
+                    continue;
+                }
+                const PIX* q = p + (size_t)cols[m] * nComponents;
+                for (int c = 0; c < nComponents; ++c) {
+                    acc[c] += _g.k[m] * q[c];
                 }
             }
-            for (int c = 0; c < nComponents; ++c) {
-                v[c] = (float)acc[c];
-            }
+        }
+        for (int c = 0; c < nComponents; ++c) {
+            v[c] = (float)acc[c];
         }
 
         return v;
     }
 
-    // F(x, y) = sum_l g(l) H(x, y - N + l), for (x, y) in the region
+    // F(x, y) = sum_l g(l) H(x, y - N + l), for (x, y) in the region: the cached value inline, the computation
+    // (computeF) out of line
     const float* valueF(int x,
                         int y)
     {
         const size_t k = (size_t)(y - _y1) * _w + (x - _x1);
+
+        return (_Fs[k] == _stamp) ? &_F[k * nComponents] : computeF(x, y, k);
+    }
+
+    NEVER_INLINE const float* computeF(int x,
+                                       int y,
+                                       size_t k)
+    {
         float* v = &_F[k * nComponents];
-        if (_Fs[k] != _stamp) {
-            _Fs[k] = _stamp;
-            double acc[nComponents];
+        _Fs[k] = _stamp;
+        double acc[nComponents];
+        for (int c = 0; c < nComponents; ++c) {
+            acc[c] = 0.;
+        }
+        for (int l = 0; l <= 2 * _g.N; ++l) {
+            const float* h = valueH(x, y - _g.N + l);
             for (int c = 0; c < nComponents; ++c) {
-                acc[c] = 0.;
+                acc[c] += _g.k[l] * h[c];
             }
-            for (int l = 0; l <= 2 * _g.N; ++l) {
-                const float* h = valueH(x, y - _g.N + l);
-                for (int c = 0; c < nComponents; ++c) {
-                    acc[c] += _g.k[l] * h[c];
-                }
-            }
-            for (int c = 0; c < nComponents; ++c) {
-                v[c] = (float)acc[c];
-            }
+        }
+        for (int c = 0; c < nComponents; ++c) {
+            v[c] = (float)acc[c];
         }
 
         return v;
@@ -3692,7 +3867,9 @@ private:
 #undef OFXS_GETPIX
 #undef OFXS_GETI
 #undef OFXS_GETPIX4
-#undef OFXS_GETI
+#undef OFXS_GETI4
+#undef OFXS_GETV
+#undef OFXS_GETV4
 #undef OFXS_I44
 
 

@@ -21,7 +21,9 @@
 #   LUT                 ofxsLut.cpp
 #   MULTIPLANE          ofxsMultiPlane.cpp
 #   SHUTTER             ofxsShutter.cpp
-#   TRANSFORM3X3        ofxsTransform3x3.cpp (+ SHUTTER; adds /bigobj with MSVC, -Wa,-mbig-obj with MinGW GCC)
+#   TRANSFORM3X3        ofxsTransform3x3.cpp ofxsTransform3x3Describe.cpp, Transform3x3Plugin, its render
+#                       and its describe helpers (+ SHUTTER; adds /bigobj with MSVC, -Wa,-mbig-obj with
+#                       MinGW GCC)
 #   TEXT                ofxsOGLTextRenderer.cpp ofxsOGLFontData.cpp
 #   OVERLAY             no source, for plug-ins whose own code draws text with the
 #                       header-only overlay code (OverlayDraw::bitmapString,
@@ -219,7 +221,7 @@ function(supportext_add_sources TARGET)
   set(_LUT_SOURCES                ofxsLut.cpp)
   set(_MULTIPLANE_SOURCES         ofxsMultiPlane.cpp)
   set(_SHUTTER_SOURCES            ofxsShutter.cpp)
-  set(_TRANSFORM3X3_SOURCES       ofxsTransform3x3.cpp)
+  set(_TRANSFORM3X3_SOURCES       ofxsTransform3x3.cpp ofxsTransform3x3Describe.cpp)
   set(_TRANSFORM3X3_DEPENDS       SHUTTER)
   set(_TEXT_SOURCES               ofxsOGLTextRenderer.cpp ofxsOGLFontData.cpp)
   set(_OVERLAY_DEPENDS            TEXT)

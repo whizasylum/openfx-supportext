@@ -26,8 +26,10 @@
 #define MISC_TRANSFORMPROCESSOR_H
 
 #include <algorithm>
+#include <atomic>
 #include <climits>
 #include <cmath>
+#include <cstdint> // std::uint32_t
 #include <type_traits>
 #include <vector>
 
@@ -35,6 +37,7 @@
 #include "ofxsMatrix2D.h"
 #include "ofxsFilter.h"
 #include "ofxsMaskMix.h"
+#include "ofxsRGBAProcessing.h"
 #include "ofxsMacros.h"
 
 // constants for the motion blur algorithm (may depend on _motionblur)
@@ -59,17 +62,14 @@ protected:
     bool _domask;
     double _mix;
     bool _maskInvert;
+    bool _maskFringe; // apply the effect only at the edge of the mask (ofxsMaskFringe)
+    OfxsProcessChannels _process; // the channels to transform; the others are the source's (masked plug-ins)
     FilterDownscaleEnum _downscale; // Downscale Filtering
     bool _prefilter; // prefilter when scaling down, instead of supersampling (_downscale is not Off)
-    const FilterEnum _filter; // see getFilter()
-    const bool _clamp; // the plug-in's Clamp, see getClamp()
+    const FilterEnum _filter; // the filter of the render
+    const bool _clamp; // the plug-in's Clamp
 
 public:
-
-    Transform3x3ProcessorBase(OFX::ImageEffect &instance)
-        : Transform3x3ProcessorBase(instance, eFilterCubic, false)
-    {
-    }
 
     Transform3x3ProcessorBase(OFX::ImageEffect &instance,
                               FilterEnum filter,
@@ -85,23 +85,13 @@ public:
         , _domask(false)
         , _mix(1.0)
         , _maskInvert(false)
+        , _maskFringe(false)
+        , _process{true, true, true, true}
         , _downscale(eFilterDownscaleOff)
         , _prefilter(false)
         , _filter(filter)
         , _clamp(clamp)
     {
-    }
-
-    // The filter and Clamp of the render (the constructor's). Virtual only so that the subclasses that
-    // still override them compile (openfx-misc's GodRays): nothing calls them.
-    virtual FilterEnum getFilter() const
-    {
-        return _filter;
-    }
-
-    virtual bool getClamp() const
-    {
-        return _clamp;
     }
 
     /** @brief set the src image */
@@ -112,15 +102,23 @@ public:
 
     /** @brief set the optional mask image */
     void setMaskImg(const OFX::Image *v,
-                    bool maskInvert)
+                    bool maskInvert,
+                    bool maskFringe = false)
     {
-        _maskImg = v; _maskInvert = maskInvert;
+        _maskImg = v; _maskInvert = maskInvert; _maskFringe = maskFringe;
     }
 
     // Are we masking. We can't derive this from the mask image being set as NULL is a valid value for an input image
     void doMasking(bool v)
     {
         _domask = v;
+    }
+
+    // the channels to transform (a masked plug-in's channel selector): the others are copied from the
+    // source pixel under the output pixel
+    void setProcessChannels(const OfxsProcessChannels& v)
+    {
+        _process = v;
     }
 
     // Downscale Filtering (default Off: supersampling): Exact prefilters every transform per pixel
@@ -152,6 +150,22 @@ public:
     }
 };
 
+
+// The seed-th element of the van der Corput sequence in base 2
+// (http://en.wikipedia.org/wiki/Van_der_Corput_sequence): the bits of seed mirrored about the binary point,
+// sum_k bit_k 2^-(k+1). Every term is a power of 2 and there are at most 32 of them, so the sum of the digits
+// one by one was exact in double: the bits reversed, times 2^-32, is the same value, without a loop per bit.
+inline double
+ofxsTransform3x3VanDerCorput2(std::uint32_t seed)
+{
+    seed = ( (seed >> 1) & 0x55555555u ) | ( (seed & 0x55555555u) << 1 );
+    seed = ( (seed >> 2) & 0x33333333u ) | ( (seed & 0x33333333u) << 2 );
+    seed = ( (seed >> 4) & 0x0F0F0F0Fu ) | ( (seed & 0x0F0F0F0Fu) << 4 );
+    seed = ( (seed >> 8) & 0x00FF00FFu ) | ( (seed & 0x00FF00FFu) << 8 );
+    seed = (seed >> 16) | (seed << 16);
+
+    return seed * (1. / 4294967296.);
+}
 
 // What the interpolation of a render reads, the same for all its rows (transform3x3InterpolateRow)
 struct Transform3x3Sampling
@@ -406,7 +420,9 @@ struct Transform3x3AxisOf
 };
 
 // The per-filter steps of transform3x3RenderTwoPass, which the render calls through pointers, once per line
-// (transform3x3TwoPassRowsOf): one render per depth and component count, the filter chosen at run time
+// (transform3x3TwoPassRowsOf): one render per depth and component count, the filter chosen at run time. The
+// interpolations are indexed by Clamp ([1]: clamped), a template argument of the steps, so that the
+// per-value interpolation has no Clamp test (#328).
 template <class PIX, int nComponents>
 struct Transform3x3TwoPassRows
 {
@@ -416,18 +432,18 @@ struct Transform3x3TwoPassRows
     void (*axes)(const double* f, int n, int lo, int hi, bool blackOutside, Transform3x3Axis* a);
     // out[k * nComponents + c], k < n: the interpolation along x at a[k] of the source row (its pixels from x1, or
     // NULL outside the bounds; 0 outside [x1, x2))
-    void (*across)(const PIX* row, int x1, int x2, const Transform3x3Axis* a, int n, bool clamp, double* out);
+    void (*across[2])(const PIX* row, int x1, int x2, const Transform3x3Axis* a, int n, double* out);
     // out[r * nComponents + c], r < rows: across at a of the source rows row, row + rowBytes, ... (inside the
     // bounds): one call per output row in the swapped path, instead of one per source row (#323)
-    void (*acrossRows)(const PIX* row, std::ptrdiff_t rowBytes, int rows, int x1, int x2, const Transform3x3Axis& a, bool clamp, double* out);
+    void (*acrossRows[2])(const PIX* row, std::ptrdiff_t rowBytes, int rows, int x1, int x2, const Transform3x3Axis& a, double* out);
     // pixels[x * nComponents + c], x < n: the interpolation along y at a of the rows h[0] ... h[taps - 1]
-    void (*down)(const double* const* h, const Transform3x3Axis& a, int n, bool clamp, float* pixels);
+    void (*down[2])(const double* const* h, const Transform3x3Axis& a, int n, float* pixels);
     // pixels[x * nComponents + c], x < n: the interpolation along y at a[x] of the rows v of the source rows
     // [jlo, jhi], and outside them of outside
-    void (*gather)(const double* v, int jlo, int jhi, double outside, const Transform3x3Axis* a, int n, bool clamp, float* pixels);
+    void (*gather[2])(const double* v, int jlo, int jhi, double outside, const Transform3x3Axis* a, int n, float* pixels);
 };
 
-template <class PIX, int nComponents, FilterEnum filter>
+template <class PIX, int nComponents, FilterEnum filter, bool clamp>
 struct Transform3x3TwoPassSteps
 {
     typedef Transform3x3AxisOf<filter> Of;
@@ -449,7 +465,6 @@ struct Transform3x3TwoPassSteps
                        int x2,
                        const Transform3x3Axis* a,
                        int n,
-                       bool clamp,
                        double* out)
     {
         double v[Of::n];
@@ -470,18 +485,16 @@ struct Transform3x3TwoPassSteps
                            int x1,
                            int x2,
                            const Transform3x3Axis& a,
-                           bool clamp,
                            double* out)
     {
         for (int r = 0; r < rows; ++r) {
-            across( (const PIX*)( (const char*)row + r * rowBytes ), x1, x2, &a, 1, clamp, &out[(size_t)r * nComponents] );
+            across( (const PIX*)( (const char*)row + r * rowBytes ), x1, x2, &a, 1, &out[(size_t)r * nComponents] );
         }
     }
 
     static void down(const double* const* h,
                      const Transform3x3Axis& a,
                      int n,
-                     bool clamp,
                      float* pixels)
     {
         double v[Of::n];
@@ -501,7 +514,6 @@ struct Transform3x3TwoPassSteps
                        double outside,
                        const Transform3x3Axis* a,
                        int n,
-                       bool clamp,
                        float* pixels)
     {
         double v[Of::n];
@@ -523,12 +535,16 @@ Transform3x3TwoPassRows<PIX, nComponents>
 transform3x3TwoPassRowsOf()
 {
     if constexpr ( (filter == eFilterImpulse) || (filter == eFilterBox) ) {
-        return Transform3x3TwoPassRows<PIX, nComponents>{ 0, false, NULL, NULL, NULL, NULL, NULL };
+        return Transform3x3TwoPassRows<PIX, nComponents>{ 0, false, NULL, { NULL, NULL }, { NULL, NULL }, { NULL, NULL }, { NULL, NULL } };
     } else {
-        typedef Transform3x3TwoPassSteps<PIX, nComponents, filter> S;
+        typedef Transform3x3TwoPassSteps<PIX, nComponents, filter, false> S;
+        // [1], clamped: the clamped steps for the filters that use Clamp; for the others, the same steps as [0],
+        // never used (transform3x3RenderTwoPass tests k.clamps)
+        typedef Transform3x3TwoPassSteps<PIX, nComponents, filter, ofxsFilterUsesClamp(filter)> Sc;
 
-        return Transform3x3TwoPassRows<PIX, nComponents>{ Transform3x3AxisOf<filter>::n, ofxsFilterUsesClamp(filter),
-                                                          &S::axes, &S::across, &S::acrossRows, &S::down, &S::gather };
+        return Transform3x3TwoPassRows<PIX, nComponents>{ Transform3x3AxisOf<filter>::n, ofxsFilterUsesClamp(filter), &S::axes,
+                                                          { &S::across, &Sc::across }, { &S::acrossRows, &Sc::acrossRows },
+                                                          { &S::down, &Sc::down }, { &S::gather, &Sc::gather } };
     }
 }
 
@@ -589,12 +605,12 @@ transform3x3RenderTwoPass(const Transform3x3Sampling& s,
                 const int slot = (int)( ( (long long)j % T + T ) % T );
                 double* hs = &rows[(size_t)slot * W * nComponents];
                 if (cached[slot] != j) {
-                    k.across(srcRow(j), b.x1, b.x2, cols.data(), W, clamp, hs);
+                    k.across[clamp](srcRow(j), b.x1, b.x2, cols.data(), W, hs);
                     cached[slot] = j;
                 }
                 h[i] = hs;
             }
-            k.down(h, ay, W, clamp, pixels.data());
+            k.down[clamp](h, ay, W, pixels.data());
             out.row(y, window.x1, window.x2, pixels.data());
         }
     } else {
@@ -618,11 +634,11 @@ transform3x3RenderTwoPass(const Transform3x3Sampling& s,
             k.axes(&fx, 1, b.x1, b.x2, s.blackOutside, &ax);
             // the interpolation along x of every source row at fx, and of a row outside the bounds (zeros)
             double outside[nComponents];
-            k.across(NULL, b.x1, b.x2, &ax, 1, clamp, outside);
+            k.across[clamp](NULL, b.x1, b.x2, &ax, 1, outside);
             if (jhi >= jlo) {
-                k.acrossRows(srcRow(jlo), s.srcImg->getRowBytes(), jhi - jlo + 1, b.x1, b.x2, ax, clamp, rows.data());
+                k.acrossRows[clamp](srcRow(jlo), s.srcImg->getRowBytes(), jhi - jlo + 1, b.x1, b.x2, ax, rows.data());
             }
-            k.gather(rows.data(), jlo, jhi, outside[0], cols.data(), W, clamp, pixels.data());
+            k.gather[clamp](rows.data(), jlo, jhi, outside[0], cols.data(), W, pixels.data());
             out.row(y, window.x1, window.x2, pixels.data());
         }
     }
@@ -662,11 +678,71 @@ private:
     const InterpolateRow _interpolateRow;
     const TwoPassRows _twoPassRows;
     const bool _masked;
+    // the first row not yet given to a thread (multiThreadFunction)
+    std::atomic<int> _nextRow{0};
+
+    void preProcess() OVERRIDE
+    {
+        _nextRow = _renderWindow.y1;
+    }
+
+    // The render window is shared by the threads in blocks of rows, each taken by the next thread that is
+    // free, instead of one band of rows per thread: the regions where a pixel is cheap (outside the source,
+    // the far side of a perspective) no longer leave threads idle. About 4 blocks per thread, of at least 16
+    // rows. One thread, and the renders that rendersInBands() names, keep one band per thread.
+    void multiThreadFunction(unsigned int threadId,
+                             unsigned int nThreads) OVERRIDE
+    {
+        if ( (nThreads <= 1) || rendersInBands() ) {
+            OFX::ImageProcessor::multiThreadFunction(threadId, nThreads);
+
+            return;
+        }
+        const int y2 = _renderWindow.y2;
+        const int block = (int)(std::max)( 16LL, ( (long long)y2 - _renderWindow.y1 ) / (4LL * nThreads) );
+        for (;;) {
+            // take the rows [y1, y1 + n), without moving _nextRow beyond y2 (no int overflow near INT_MAX)
+            int y1 = _nextRow.load();
+            int n = 0;
+            do {
+                if (y1 >= y2) {
+                    return;
+                }
+                n = (int)(std::min)( (long long)block, (long long)y2 - y1 );
+            } while ( !_nextRow.compare_exchange_weak(y1, y1 + n) );
+            if ( _effect.abort() ) {
+                return;
+            }
+            OfxRectI win = _renderWindow;
+            win.y1 = y1;
+            win.y2 = y1 + n;
+            multiThreadProcessImages(win, _renderScale);
+        }
+    }
+
+    // The renders that keep one band of rows per thread (multiThreadFunction). Each output pixel of renderRows
+    // and renderRowsMotionBlur depends only on its own position, so these take blocks. Of the renders that
+    // multiThreadProcessImages tries first:
+    // - the transforms that only scale, translate or swap the axes (renderPixelCopy, renderTwoPass, and in
+    //   renderPrefiltered OfxsFilterPrefilterSeparable) cost the same on every row, and set up a window's columns
+    //   (and, in two passes, its first source rows) once per window, which blocks would repeat;
+    // - Feline's cached render (renderPrefiltered, OfxsFilterFelineLazy): its output doesn't depend on the window
+    //   (functional_prefilter_feline, "lazy split"), but its rows cost about the same, and blocks would cut its
+    //   16-row tiles and repeat their set-up.
+    // Keep this in step with multiThreadProcessImages and renderPrefiltered.
+    bool rendersInBands() const
+    {
+        const OFX::Matrix3x3& H = _invtransform[0];
+
+        return (_motionblur == 0.) &&
+               ( ofxsFilterPrefilterIsSeparable(H) || ( _prefilter && (_downscale == eFilterDownscaleFeline) && ofxsFilterIsAffine(H) ) );
+    }
 
     void multiThreadProcessImages(const OfxRectI& procWindow, const OfxPointD& rs) OVERRIDE
     {
         unused(rs);
         assert(_invtransform);
+        // keep rendersInBands() in step with this dispatch
         if (_motionblur == 0.) { // no motion blur
             if (_downscale == eFilterDownscaleRows) {
                 // every pixel is ofxsFilterInterpolate2DRows(), which copies the pixels of a pixel map too
@@ -703,8 +779,21 @@ private:
                     const float* pixels,
                     PIX* dstPix) const
     {
+        if ( !masked && ( (float)_mix == 1.f ) ) {
+            // ofxsMaskMix unmasked with Mix 1 is ofxsPix: one loop over the row
+            for (int i = 0; i < (x2 - x1) * nComponents; ++i) {
+                dstPix[i] = ofxsClampIfInt<PIX, maxValue>(pixels[i], 0, maxValue);
+            }
+
+            return;
+        }
+        const bool all = !masked || ofxsProcessChannelsAll(_process, nComponents);
         for (int x = x1; x < x2; ++x, dstPix += nComponents, pixels += nComponents) {
-            ofxsMaskMix<PIX, nComponents, maxValue, masked>(pixels, x, y, _srcImg, _domask, _maskImg, (float)_mix, _maskInvert, dstPix);
+            ofxsMaskMix<PIX, nComponents, maxValue, masked>(pixels, x, y, _srcImg, _domask, _maskImg, (float)_mix, _maskInvert, dstPix, _maskFringe);
+            if (!all) {
+                const PIX* srcPix = _srcImg ? (const PIX*)_srcImg->getPixelAddress(x, y) : NULL;
+                ofxsCopyBackUnprocessedChannels<PIX, nComponents>(srcPix, dstPix, _process);
+            }
         }
     }
 
@@ -832,6 +921,7 @@ private:
     // than per pixel. False if procWindow is to be rendered per pixel (renderRows). Impulse and Box are not
     // kernel filters, and are always rendered per pixel. Motion blur renders per pixel (renderRowsMotionBlur):
     // its pixels average several transforms.
+    // rendersInBands() mirrors which of these renders keep one band per thread.
     bool renderPrefiltered(const OfxRectI& procWindow)
     {
         if ( !_prefilter || (_filter == eFilterImpulse) || (_filter == eFilterBox) || !_srcImg || !_srcImg->getPixelData() ) {
@@ -912,13 +1002,12 @@ private:
                 int maxsamples = minsamples;
                 while (sample < maxsamples) {
                     for (; sample < maxsamples; ++sample, ++seed) {
-                        //int t = 0.5*(van_der_corput<2>(seed1) + van_der_corput<3>(seed2)) * _invtransform.size();
                         int t;
                         if (sample < minsamples) {
                             // distribute the first samples evenly over the interval
-                            t = (int)( ( sample  + van_der_corput<2>(seed) ) * _invtransformsize / (double)minsamples );
+                            t = (int)( ( sample  + ofxsTransform3x3VanDerCorput2(seed) ) * _invtransformsize / (double)minsamples );
                         } else {
-                            t = (int)(van_der_corput<2>(seed) * _invtransformsize);
+                            t = (int)(ofxsTransform3x3VanDerCorput2(seed) * _invtransformsize);
                         }
                         // NON-GENERIC TRANSFORM
                         _interpolateRow(s, _invtransform[t], y, x, x + 1, tmpPix);
@@ -1001,28 +1090,6 @@ private:
         }
     } // renderRowsMotionBlur
 
-    // Compute the /seed/th element of the van der Corput sequence
-    // see http://en.wikipedia.org/wiki/Van_der_Corput_sequence
-    template <int base>
-    double van_der_corput(unsigned int seed)
-    {
-        double base_inv;
-        int digit;
-        double r;
-
-        r = 0.0;
-
-        base_inv = 1.0 / ( (double)base );
-
-        while (seed != 0) {
-            digit = seed % base;
-            r = r + ( (double)digit ) * base_inv;
-            base_inv = base_inv / ( (double)base );
-            seed = seed / base;
-        }
-
-        return r;
-    }
 
     unsigned int hash(unsigned int a)
     {

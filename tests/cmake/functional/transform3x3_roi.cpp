@@ -28,15 +28,22 @@
 // source region, and tiles or cropped renders then read source pixels the host didn't render.
 //
 // The render check (#306): a Filter value outside FilterEnum (a corrupt project, a buggy host) makes
-// Transform3x3Plugin::render fail with a persistent error message, instead of leaving the output unwritten.
+// Transform3x3Plugin::render fail with a persistent error message, instead of leaving the output unwritten. So do
+// a Downscale Filtering value outside its options (#312) and, with motion blur, a Shutter Offset value outside its
+// options (#327); a Shutter Offset that isn't used doesn't.
+//
+// Extend Edges (openfx-misc#534, testExtendEdges): the opt-in checkbox of Transform3x3DescribeInContextEnd extends the
+// RoD to the source RoD with Black Outside off, and a plug-in without it keeps its RoD (see testExtendEdges).
 //
 // Prints one line per failed check, and exits with 0 if all passed.
 #include <algorithm>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <cstring>
 #include <memory>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "MockHost.h"
@@ -58,27 +65,35 @@ class TestTransform
 {
 public:
     TestTransform(OfxImageEffectHandle handle,
-                  bool masked)
-        : OFX::Transform3x3Plugin(handle, masked, eTransform3x3ParamsTypeNone)
+                  bool masked,
+                  Transform3x3ParamsTypeEnum paramsType = eTransform3x3ParamsTypeNone)
+        : OFX::Transform3x3Plugin(handle, masked, paramsType)
     {
     }
 
     OFX::Matrix3x3 inverse;
+    double velocity = 0.; // the inverse transform's translation in x per frame (0: not animated)
+    bool identity = false; // what isIdentity(time) says
+
+    bool isIdentity(double /*time*/) OVERRIDE { return identity; }
 
     // setExactRoDMargins(true), for the RoD check of an unknown filter
     void exactRoDMargins() { setExactRoDMargins(true); }
 
 private:
-    bool getInverseTransformCanonical(double /*time*/,
+    bool getInverseTransformCanonical(double time,
                                       int /*view*/,
                                       double /*amount*/,
                                       bool invert,
                                       OFX::Matrix3x3* invtransform) const OVERRIDE
     {
+        OFX::Matrix3x3 H = inverse;
+        H.m[2] += velocity * time;
         if (invert) {
-            return false; // (never inverted here)
+            // the forward transform, which the RoD action asks for
+            return H.inverse(invtransform);
         }
-        *invtransform = inverse;
+        *invtransform = H;
 
         return true;
     }
@@ -107,7 +122,12 @@ struct Instance
     SxMock::Effect mock;
     std::unique_ptr<TestTransform> plugin;
 
-    explicit Instance(bool masked)
+    // motionBlur: the plug-in has the motion blur params (a shutter of 0.5 and Motion Blur 1, at the Shutter Offset
+    // shutterOffset); extendEdges: the value of the opt-in Extend Edges param (-1: the plug-in has none)
+    explicit Instance(bool masked,
+                      bool motionBlur = false,
+                      int shutterOffset = 0,
+                      int extendEdges = -1)
         : mock(NULL)
     {
         mock.addClip(kOfxImageEffectOutputClipName);
@@ -127,7 +147,26 @@ struct Instance
         mock.addParam(kParamFilterClamp, kOfxParamTypeBoolean, V{0.});
         // Black Outside on: the RoI is not moved to the source RoD's edge (which the fake host doesn't have)
         mock.addParam(kParamFilterBlackOutside, kOfxParamTypeBoolean, V{1.});
-        plugin.reset( new TestTransform(mock.handle(), masked) );
+        if (extendEdges >= 0) {
+            mock.addParam(kParamTransform3x3ExtendEdges, kOfxParamTypeBoolean, V{(double)extendEdges});
+        }
+        if (motionBlur) {
+            mock.params.params[kParamTransform3x3MotionBlur]->value[0] = 1.;
+            mock.addParam(kParamTransform3x3DirectionalBlur, kOfxParamTypeBoolean, V{0.});
+            mock.addParam(kParamShutter, kOfxParamTypeDouble, V{0.5});
+            mock.addParam(kParamShutterOffset, kOfxParamTypeChoice, V{(double)shutterOffset});
+            mock.addParam(kParamShutterCustomOffset, kOfxParamTypeDouble, V{0.});
+        }
+        construct(masked, motionBlur);
+    }
+
+    // (re)construct the plug-in, which reads the params' values as they are then
+    void construct(bool masked,
+                   bool motionBlur = false)
+    {
+        plugin.reset( new TestTransform(mock.handle(), masked,
+                                        motionBlur ? OFX::Transform3x3Plugin::eTransform3x3ParamsTypeMotionBlur
+                                        : OFX::Transform3x3Plugin::eTransform3x3ParamsTypeNone) );
     }
 
     void setBool(const char* name,
@@ -481,13 +520,94 @@ clipGetRegionOfDefinition(OfxImageClipHandle,
     return kOfxStatOK;
 }
 
+// The source RoI (*roi) and the RoD (*rod) of an instance with the inverse transform H (by default the identity,
+// translated), with Black Outside (on) and exact RoD margins (the RoD is widened by the filter's support): 1 if the
+// RoI is set, plus 2 if the RoD is
+int
+regionsOf(Instance& in,
+          OfxRectD* roi,
+          OfxRectD* rod,
+          const OFX::Matrix3x3& H = rotation(1., 0.))
+{
+    in.plugin->inverse = H;
+    OFX::RegionsOfInterestArguments rargs;
+    rargs.time = 0.;
+    rargs.renderScale.x = rargs.renderScale.y = 1.;
+    rargs.regionOfInterest = { 0., 0., 4., 4. };
+#ifdef OFX_EXTENSIONS_NUKE
+    rargs.view = 0;
+#endif
+    rargs.isThumbnailRender = false;
+    RoISetter setter;
+    in.plugin->getRegionsOfInterest(rargs, setter);
+    *roi = setter.roi;
+    in.plugin->exactRoDMargins();
+    OFX::RegionOfDefinitionArguments dargs;
+    dargs.time = 0.;
+    dargs.renderScale.x = dargs.renderScale.y = 1.;
+#ifdef OFX_EXTENSIONS_NUKE
+    dargs.view = 0;
+#endif
+    dargs.isThumbnailRender = false;
+    *rod = { 0., 0., 0., 0. };
+    const bool hasRoD = in.plugin->getRegionOfDefinition(dargs, *rod);
+
+    return (setter.set ? 1 : 0) + (hasRoD ? 2 : 0);
+}
+
+bool
+sameRect(const OfxRectD& a,
+         const OfxRectD& b)
+{
+    return (a.x1 == b.x1) && (a.y1 == b.y1) && (a.x2 == b.x2) && (a.y2 == b.y2);
+}
+
+// an RGBA image of the fake host (float or byte PIX), its bounds and RoD b, with the values v(x, y) in all components
+template <class PIX>
+struct RenderImageOf
+{
+    std::vector<PIX> data;
+    SxMock::Props props;
+
+    template <class F>
+    RenderImageOf(const OfxRectI& b,
+                  F v)
+        : data( (size_t)(b.x2 - b.x1) * (b.y2 - b.y1) * 4 )
+    {
+        for (int y = b.y1; y < b.y2; ++y) {
+            for (int x = b.x1; x < b.x2; ++x) {
+                std::fill_n( &data[( (size_t)(y - b.y1) * (b.x2 - b.x1) + (x - b.x1) ) * 4], 4, (PIX)v(x, y) );
+            }
+        }
+        props.p[kOfxImagePropData] = { (void*)&data[0] };
+        props.i[kOfxImagePropRowBytes] = { (int)( (b.x2 - b.x1) * 4 * sizeof(PIX) ) };
+        props.d[kOfxImagePropPixelAspectRatio] = { 1. };
+        props.s[kOfxImageEffectPropComponents] = { kOfxImageComponentRGBA };
+        props.s[kOfxImageEffectPropPixelDepth] = { std::is_same<PIX, float>::value ? kOfxBitDepthFloat : kOfxBitDepthByte };
+        props.s[kOfxImageEffectPropPreMultiplication] = { kOfxImagePreMultiplied };
+        props.i[kOfxImagePropRegionOfDefinition] = { b.x1, b.y1, b.x2, b.y2 };
+        props.i[kOfxImagePropBounds] = { b.x1, b.y1, b.x2, b.y2 };
+        props.s[kOfxImagePropField] = { kOfxImageFieldNone };
+        props.s[kOfxImagePropUniqueIdentifier] = { "image" };
+        props.d[kOfxImageEffectPropRenderScale] = { 1., 1. };
+    }
+
+    PIX at(const OfxRectI& b,
+           int x,
+           int y) const { return data[( (size_t)(y - b.y1) * (b.x2 - b.x1) + (x - b.x1) ) * 4]; }
+};
+
+typedef RenderImageOf<float> RenderImage;
+
 // An unknown filter (#306): with a Filter value outside FilterEnum (below it, just above it, far above it),
 // Transform3x3Plugin::render throws OFX::Exception::Suite (kOfxStatFailed) with a persistent error
 // message, and the RoI action still sets a source RoI and the RoD action a RoD (those of Cubic). The same for a
 // Downscale Filtering value outside FilterDownscaleEnum (#312, "Unknown downscale filtering"; the RoI is
-// Exact's). Each casts the value to its enum only after ofxsFilterIsValid or ofxsFilterDownscaleIsValid:
-// functional_transform3x3_roi_sanitize (-fsanitize=enum) stops at the load of an enum outside its values if
-// one of them doesn't (#319).
+// Exact's). The same, with motion blur, for a Shutter Offset value outside ShutterOffsetEnum (#327, "Unknown shutter
+// offset"; the RoI and RoD are those of Start, its default), and a Shutter Offset that isn't used (Motion Blur 0,
+// directional blur) doesn't fail the render. Each casts the value to its enum only after checking it
+// (ofxsChoiceToEnum): functional_transform3x3_roi_sanitize (-fsanitize=enum) stops at the load of an enum outside
+// its values if one of them doesn't (#319).
 void
 testRenderUnknownFilter()
 {
@@ -514,11 +634,53 @@ testRenderUnknownFilter()
         { kParamFilterDownscale, -1, "Unknown downscale filtering" },
         { kParamFilterDownscale, (int)OFX::eFilterDownscaleFeline + 1, "Unknown downscale filtering" },
         { kParamFilterDownscale, 1000, "Unknown downscale filtering" },
+        { kParamShutterOffset, -1, "Unknown shutter offset" },
+        { kParamShutterOffset, (int)eShutterOffsetCustom + 1, "Unknown shutter offset" },
+        { kParamShutterOffset, 1000, "Unknown shutter offset" },
     };
+    // The RoI and RoD of an unknown value are those of the option it falls back to (fallback), which they are
+    // compared with, with an inverse transform H where that option's differ from those of another one (other),
+    // checked first: for the Filter, a scale-up by 4, whose RoD the filter's support widens by more than a pixel,
+    // and the RoI too; for Downscale Filtering, a scale-down by 4, whose RoI the prefilter widens; for the Shutter
+    // Offset cases, which have motion blur (the offset is used), a transform that moves (velocity), whose shutter
+    // interval the offset shifts.
+    struct Fallback
+    {
+        const char* param;
+        int fallback;
+        int other;
+        OFX::Matrix3x3 H;
+    };
+    const Fallback fallbacks[] = {
+        { kParamFilterType, (int)OFX::eFilterCubic, (int)OFX::eFilterImpulse, rotation(0.25, 0.) },
+        { kParamFilterDownscale, (int)OFX::eFilterDownscaleExact, (int)OFX::eFilterDownscaleOff, rotation(4., 0.) },
+        { kParamShutterOffset, (int)eShutterOffsetStart, (int)eShutterOffsetCentered, rotation(1., 0.) },
+    };
+    const auto regionsWith = [](const Fallback& f,
+                                int value,
+                                OfxRectD* roi,
+                                OfxRectD* rod) {
+        const bool shutter = (std::string(f.param) == kParamShutterOffset);
+        Instance in(false, shutter);
+        in.plugin->velocity = shutter ? 8. : 0.;
+        in.mock.params.params[f.param]->value[0] = (double)value;
+        regionsOf(in, roi, rod, f.H);
+    };
+    for (const auto& f : fallbacks) {
+        OfxRectD roi, rod, otherRoI, otherRoD;
+        regionsWith(f, f.fallback, &roi, &rod);
+        regionsWith(f, f.other, &otherRoI, &otherRoD);
+        ++gChecks;
+        if ( sameRect(roi, otherRoI) && sameRect(rod, otherRoD) ) {
+            ++gFailures;
+            std::printf("FAIL render unknown %s: options %d and %d have the same RoI and RoD\n", f.param, f.fallback, f.other);
+        }
+    }
     for (const auto& u : cases) {
         const int value = u.value;
         gPersistentMessage.clear();
-        Instance in(false);
+        const bool shutter = (std::string(u.param) == kParamShutterOffset);
+        Instance in(false, shutter);
         in.plugin->inverse = rotation(1., 0.);
         in.mock.params.params[u.param]->value[0] = (double)value;
         OFX::RenderArguments args = OFX::RenderArguments();
@@ -543,38 +705,467 @@ testRenderUnknownFilter()
             ++gFailures;
             std::printf("FAIL render unknown %s %d: the persistent message is \"%s\"\n", u.param, value, gPersistentMessage.c_str());
         }
-        OFX::RegionsOfInterestArguments rargs;
-        rargs.time = 0.;
-        rargs.renderScale.x = rargs.renderScale.y = 1.;
-        rargs.regionOfInterest = { 0., 0., 4., 4. };
-#ifdef OFX_EXTENSIONS_NUKE
-        rargs.view = 0;
-#endif
-        rargs.isThumbnailRender = false;
-        RoISetter setter;
-        in.plugin->getRegionsOfInterest(rargs, setter);
+        OfxRectD roi, rod;
+        const int regions = regionsOf(in, &roi, &rod);
         ++gChecks;
-        if (!setter.set) {
+        if ( !(regions & 1) ) {
             ++gFailures;
             std::printf("FAIL render unknown %s %d: no source RoI\n", u.param, value);
         }
-        // with Black Outside (on) and exact RoD margins, the RoD is widened by the filter's support
-        in.plugin->exactRoDMargins();
-        OFX::RegionOfDefinitionArguments dargs;
-        dargs.time = 0.;
-        dargs.renderScale.x = dargs.renderScale.y = 1.;
-#ifdef OFX_EXTENSIONS_NUKE
-        dargs.view = 0;
-#endif
-        dargs.isThumbnailRender = false;
-        OfxRectD rod = { 0., 0., 0., 0. };
-        const bool hasRoD = in.plugin->getRegionOfDefinition(dargs, rod);
         ++gChecks;
-        if ( !hasRoD || !(rod.x1 < rod.x2) || !(rod.y1 < rod.y2) ) {
+        if ( !(regions & 2) || !(rod.x1 < rod.x2) || !(rod.y1 < rod.y2) ) {
             ++gFailures;
             std::printf("FAIL render unknown %s %d: no RoD\n", u.param, value);
         }
+        for (const auto& f : fallbacks) {
+            if (std::string(f.param) != u.param) {
+                continue;
+            }
+            OfxRectD fallbackRoI, fallbackRoD;
+            regionsWith(f, f.fallback, &fallbackRoI, &fallbackRoD);
+            regionsWith(f, value, &roi, &rod);
+            ++gChecks;
+            if ( !sameRect(roi, fallbackRoI) || !sameRect(rod, fallbackRoD) ) {
+                ++gFailures;
+                std::printf("FAIL render unknown %s %d: the RoI or RoD is not that of option %d\n", u.param, value, f.fallback);
+            }
+        }
     }
+    // an unknown Shutter Offset that isn't used (Motion Blur 0, or directional blur) doesn't fail the render, which
+    // writes the whole window (#327)
+    for (int value : { -1, (int)eShutterOffsetCustom + 1, 1000 }) {
+        for (int directional = 0; directional < 2; ++directional) {
+            Instance in(false, true, value);
+            in.plugin->inverse = rotation(1., 0.);
+            if (directional) {
+                in.setBool(kParamTransform3x3DirectionalBlur, true);
+            } else {
+                in.mock.params.params[kParamTransform3x3MotionBlur]->value[0] = 0.;
+            }
+            const OfxRectI win = { 0, 0, 4, 4 };
+            RenderImage src( win, [](int x, int y) { return 0.25f * x + 0.0625f * y; } );
+            RenderImage dst( win, [](int, int) { return -1.f; } );
+            gImages[in.mock.clips[kOfxImageEffectOutputClipName].get()] = &dst.props;
+            gImages[in.mock.clips[kOfxImageEffectSimpleSourceClipName].get()] = &src.props;
+            gPersistentMessage.clear();
+            OFX::RenderArguments args = OFX::RenderArguments();
+            args.time = 0.;
+            args.renderScale.x = args.renderScale.y = 1.;
+            args.renderWindow = win;
+            args.fieldToRender = OFX::eFieldNone;
+            args.renderQualityDraft = false;
+            OfxStatus status = kOfxStatOK;
+            try {
+                static_cast<OFX::ImageEffect&>(*in.plugin).render(args);
+            } catch (const OFX::Exception::Suite& e) {
+                status = e.status();
+            }
+            ++gChecks;
+            if ( (status != kOfxStatOK) || !gPersistentMessage.empty() ||
+                 (*std::min_element( dst.data.begin(), dst.data.end() ) < 0.f) ) {
+                ++gFailures;
+                std::printf("FAIL render unused unknown shutter offset %d (%s): %s, message \"%s\"\n", value,
+                            directional ? "directional blur" : "Motion Blur 0", OFX::mapStatusToString(status), gPersistentMessage.c_str());
+            }
+            gImages.clear();
+        }
+    }
+    OFX::Private::gMessageSuiteV2 = saved;
+    OFX::Private::gEffectSuite = savedEffectSuite;
+}
+
+// the RoD action's RoD of an instance (render scale 1, at time)
+OfxRectD
+rodOf(Instance& in,
+      double time = 0.)
+{
+    OFX::RegionOfDefinitionArguments dargs;
+    dargs.time = time;
+    dargs.renderScale.x = dargs.renderScale.y = 1.;
+#ifdef OFX_EXTENSIONS_NUKE
+    dargs.view = 0;
+#endif
+    dargs.isThumbnailRender = false;
+    OfxRectD rod = { 0., 0., 0., 0. };
+    ++gChecks;
+    if ( !in.plugin->getRegionOfDefinition(dargs, rod) ) {
+        ++gFailures;
+        std::printf("FAIL extend edges: no RoD\n");
+    }
+
+    return rod;
+}
+
+// The render of Extend Edges's RoD, on PIX (float or byte) RGBA images: the source (0, 0, 4, 4) has 16 different values
+// (1 to 16), rotated by 30 degrees about (2.3, 1.6) and translated by (1.7, -0.9), Black
+// Outside off, Extend Edges on, with filter (and Clamp), Downscale Filtering off. The
+// whole RoD (rounded out to pixels) is rendered. With Black Outside off, every tap outside the source is clamped to it,
+// so a pixel outside the source interpolates the source extended by repeating its edge pixels (it is the corner pixel
+// only where both coordinates are outside):
+// - Impulse: every pixel is the source pixel that contains the inverse transform of its centre, clamped to the
+//   source; the rotation leaves no centre within 1e-6 of a pixel edge (counted), where the nearest pixel would be a tie;
+// - the other filters: every pixel is bit for bit the one of the same render from the source padded by edge
+//   replication (8 pixels on each side, beyond every filter's reach), which reads the same values with the same
+//   weights without clamping.
+template <class PIX>
+void
+renderExtended(OFX::FilterEnum filter,
+               bool clamp)
+{
+    const char* const depth = std::is_same<PIX, float>::value ? "float" : "byte";
+    Instance in(false, false, 0, 1);
+    for (const char* clip : { kOfxImageEffectOutputClipName, kOfxImageEffectSimpleSourceClipName }) {
+        in.mock.clips[clip]->s[kOfxImageEffectPropPixelDepth] = { std::is_same<PIX, float>::value ? kOfxBitDepthFloat : kOfxBitDepthByte };
+    }
+    in.setBool(kParamFilterBlackOutside, false);
+    in.setBool(kParamFilterClamp, clamp);
+    in.mock.params.params[kParamFilterType]->value[0] = (double)filter;
+    in.setDownscale(OFX::eFilterDownscaleOff);
+    const double a = 30. * kPi / 180.;
+    const double cx = 2.3, cy = 1.6, tx = 1.7, ty = -0.9;
+    // source = R(-a) (output - c - t) + c
+    const double c = std::cos(a), sn = std::sin(a);
+    in.plugin->inverse = OFX::Matrix3x3(c, sn, cx - c * (cx + tx) - sn * (cy + ty),
+                                        -sn, c, cy + sn * (cx + tx) - c * (cy + ty),
+                                        0., 0., 1.);
+    const OfxRectD rod = rodOf(in);
+    const OfxRectI win = { (int)std::floor(rod.x1), (int)std::floor(rod.y1), (int)std::ceil(rod.x2), (int)std::ceil(rod.y2) };
+    const OfxRectI srcB = { 0, 0, 4, 4 };
+    const auto value = [](int x, int y) { return 1 + (std::max)( 0, (std::min)(3, x) ) + 4 * (std::max)( 0, (std::min)(3, y) ); };
+    // the render of the window from a source with bounds b (its pixels value(x, y))
+    const auto render = [&](const OfxRectI& b) {
+        RenderImageOf<PIX> src(b, value);
+        RenderImageOf<PIX> dst( win, [](int, int) { return 0; } );
+        gImages[in.mock.clips[kOfxImageEffectOutputClipName].get()] = &dst.props;
+        gImages[in.mock.clips[kOfxImageEffectSimpleSourceClipName].get()] = &src.props;
+        OFX::RenderArguments args = OFX::RenderArguments();
+        args.time = 0.;
+        args.renderScale.x = args.renderScale.y = 1.;
+        args.renderWindow = win;
+        args.fieldToRender = OFX::eFieldNone;
+        args.renderQualityDraft = false;
+        OfxStatus status = kOfxStatOK;
+        try {
+            static_cast<OFX::ImageEffect&>(*in.plugin).render(args);
+        } catch (const OFX::Exception::Suite& e) {
+            status = e.status();
+        }
+        ++gChecks;
+        if (status != kOfxStatOK) {
+            ++gFailures;
+            std::printf("FAIL extend edges, render %s, filter %d: %s\n", depth, (int)filter, OFX::mapStatusToString(status));
+        }
+        gImages.clear();
+
+        return dst.data;
+    };
+    const std::vector<PIX> out = render(srcB);
+    const OfxRectI paddedB = { -8, -8, 12, 12 };
+    const std::vector<PIX> reference = (filter == OFX::eFilterImpulse) ? std::vector<PIX>() : render(paddedB);
+    const auto at = [&win](const std::vector<PIX>& d, int x, int y) { return d[( (size_t)(y - win.y1) * (win.x2 - win.x1) + (x - win.x1) ) * 4]; };
+    int wrong = 0, outside = 0, ties = 0;
+    for (int y = win.y1; y < win.y2; ++y) {
+        for (int x = win.x1; x < win.x2; ++x) {
+            const double ox = x + 0.5 - cx - tx, oy = y + 0.5 - cy - ty;
+            const double sx = c * ox + sn * oy + cx, sy = -sn * ox + c * oy + cy;
+            outside += (sx < 0. || sx >= 4. || sy < 0. || sy >= 4.) ? 1 : 0;
+            PIX expected;
+            if (filter == OFX::eFilterImpulse) {
+                if ( (std::abs( sx - std::round(sx) ) < 1e-6) || (std::abs( sy - std::round(sy) ) < 1e-6) ) {
+                    ++ties;
+                    continue;
+                }
+                expected = (PIX)value( (int)std::floor(sx), (int)std::floor(sy) );
+            } else {
+                expected = at(reference, x, y);
+            }
+            ++gChecks;
+            const PIX got = at(out, x, y);
+            if ( std::memcmp( &got, &expected, sizeof(PIX) ) != 0 ) {
+                ++gFailures;
+                if (++wrong <= 4) {
+                    std::printf("FAIL extend edges, render %s, filter %d, clamp %d: pixel (%d, %d) is %.9g, not %.9g\n", depth,
+                                (int)filter, (int)clamp, x, y, (double)got, (double)expected);
+                }
+            }
+        }
+    }
+    // the cases bite: the RoD reaches beyond the transformed source on every side of the source, with no tie
+    ++gChecks;
+    if ( (ties != 0) || (outside < 20) || !(rod.x1 <= 0. && rod.y1 <= 0. && rod.x2 >= 4. && rod.y2 >= 4.) ) {
+        ++gFailures;
+        std::printf("FAIL extend edges, render %s, filter %d: %d ties, %d pixels outside the source, RoD (%g %g %g %g)\n", depth,
+                    (int)filter, ties, outside, rod.x1, rod.y1, rod.x2, rod.y2);
+    }
+    std::printf("extend edges, render %s, filter %d, clamp %d: window (%d %d %d %d), %d pixels outside the source\n",
+                depth, (int)filter, (int)clamp, win.x1, win.y1, win.x2, win.y2, outside);
+}
+
+// The getTransform action (kFnOfxImageEffectCanTransform, which Natron uses to concatenate transforms) of an instance
+// with the inverse transform H: whether it gives a transform
+bool
+givesTransform(Instance& in,
+               const OFX::Matrix3x3& H,
+               bool draft)
+{
+    in.plugin->inverse = H;
+    OFX::TransformArguments targs;
+    targs.time = 0.;
+    targs.renderScale.x = targs.renderScale.y = 1.;
+    targs.fieldToRender = OFX::eFieldNone;
+    targs.renderQualityDraft = draft;
+    targs.renderView = 0;
+    OFX::Clip* clip = NULL;
+    double m[9];
+
+    return static_cast<OFX::ImageEffect&>(*in.plugin).getTransform(targs, clip, m);
+}
+
+// the time of the fake host's timeline, for the constructor's enabled state
+double gTimeLineTime = 0.;
+
+OfxStatus
+timeLineGetTime(void*,
+                double* time)
+{
+    *time = gTimeLineTime;
+
+    return kOfxStatOK;
+}
+
+// Extend Edges (openfx-misc#534), the opt-in checkbox of Transform3x3DescribeInContextEnd. Its source RoD is
+// clipGetRegionOfDefinition's, (0, 0, 4, 4). What it checks:
+// - with Extend Edges checked, Black Outside off and a transform that is not the identity (a scale down by 2
+//   translated off the source, a rotation by 30 degrees, translated), the RoD is the bounding box of the RoD with it
+//   unchecked and of the source RoD (computed here), and differs from both; unmasked and masked (no mask, Mix 1);
+// - with Black Outside on, Extend Edges changes no RoD; at the identity (isIdentity), the RoD is the source RoD;
+// - a plug-in that didn't opt in (no param) has the RoD of one with Extend Edges unchecked, in every case above:
+//   the default changes no RoD (and the render never reads the param);
+// - the param is read at the RoD's time (animated);
+// - getTransform gives no transform when the RoD is extended (a host that concatenates would lose it), and one
+//   otherwise;
+// - the render of the whole extended RoD, rotated, in float and in bytes, with Impulse, Cubic, Keys with Clamp, Lanczos4
+//   (no scale down, see below): outside the source, the interpolation of the edge-replicated source
+//   (renderExtended);
+// - the checkbox is disabled while Black Outside is on: in the constructor (at the timeline's time), and when Black
+//   Outside changes (changedParam);
+// - Transform3x3DescribeInContextEnd defines it (a Boolean, off by default, that animates) only when asked.
+void
+testExtendEdges()
+{
+    static OfxMessageSuiteV2 ms;
+    ms.setPersistentMessage = setPersistentMessage;
+    ms.clearPersistentMessage = clearPersistentMessage;
+    OfxMessageSuiteV2* const saved = OFX::Private::gMessageSuiteV2;
+    OFX::Private::gMessageSuiteV2 = &ms;
+    static OfxImageEffectSuiteV1 es = *OFX::Private::gEffectSuite;
+    es.clipGetRegionOfDefinition = clipGetRegionOfDefinition;
+    es.clipGetImage = clipGetImage;
+    es.abort = neverAbort;
+    OfxImageEffectSuiteV1* const savedEffectSuite = OFX::Private::gEffectSuite;
+    OFX::Private::gEffectSuite = &es;
+    const OfxRectD srcRoD = { 0., 0., 4., 4. };
+    struct
+    {
+        const char* id;
+        OFX::Matrix3x3 H; // canonical inverse transform
+    } const transforms[] = {
+        { "scale down by 2, translated", OFX::Matrix3x3(2., 0., -8., 0., 2., 0., 0., 0., 1.) },
+        { "rotation by 30 degrees, translated", rotation(1., 30.) },
+    };
+    for (int masked = 0; masked < 2; ++masked) {
+        for (const auto& t : transforms) {
+            for (int blackOutside = 0; blackOutside < 2; ++blackOutside) {
+                OfxRectD rods[3]; // no param, unchecked, checked
+                for (int e = -1; e < 2; ++e) {
+                    Instance in(masked != 0, false, 0, e);
+                    in.setBool(kParamFilterBlackOutside, blackOutside != 0);
+                    in.plugin->inverse = t.H;
+                    rods[e + 1] = rodOf(in);
+                }
+                const char* const mode = masked ? "masked" : "unmasked";
+                ++gChecks;
+                if ( !sameRect(rods[0], rods[1]) ) {
+                    ++gFailures;
+                    std::printf("FAIL extend edges, %s, %s, Black Outside %d: the RoD without the param (%g %g %g %g) is not the "
+                                "one with it unchecked (%g %g %g %g)\n", t.id, mode, blackOutside, rods[0].x1, rods[0].y1, rods[0].x2,
+                                rods[0].y2, rods[1].x1, rods[1].y1, rods[1].x2, rods[1].y2);
+                }
+                OfxRectD expected = rods[1];
+                if (!blackOutside) {
+                    expected.x1 = (std::min)(rods[1].x1, srcRoD.x1);
+                    expected.y1 = (std::min)(rods[1].y1, srcRoD.y1);
+                    expected.x2 = (std::max)(rods[1].x2, srcRoD.x2);
+                    expected.y2 = (std::max)(rods[1].y2, srcRoD.y2);
+                    // the cases bite: the union is neither RoD
+                    ++gChecks;
+                    if ( sameRect(expected, rods[1]) || sameRect(expected, srcRoD) ) {
+                        ++gFailures;
+                        std::printf("FAIL extend edges, %s, %s: the transformed RoD contains or is inside the source's\n", t.id, mode);
+                    }
+                }
+                ++gChecks;
+                if ( !sameRect(rods[2], expected) ) {
+                    ++gFailures;
+                    std::printf("FAIL extend edges, %s, %s, Black Outside %d: the RoD (%g %g %g %g) is not (%g %g %g %g)\n", t.id, mode,
+                                blackOutside, rods[2].x1, rods[2].y1, rods[2].x2, rods[2].y2, expected.x1, expected.y1, expected.x2,
+                                expected.y2);
+                }
+            }
+        }
+    }
+    // the identity: the source RoD, with or without the param
+    for (int e = -1; e < 2; ++e) {
+        Instance in(false, false, 0, e);
+        in.setBool(kParamFilterBlackOutside, false);
+        in.plugin->inverse = OFX::Matrix3x3(1., 0., 0., 0., 1., 0., 0., 0., 1.);
+        in.plugin->identity = true;
+        const OfxRectD rod = rodOf(in);
+        ++gChecks;
+        if ( !sameRect(rod, srcRoD) ) {
+            ++gFailures;
+            std::printf("FAIL extend edges, identity, param %d: the RoD (%g %g %g %g) is not the source's\n", e, rod.x1, rod.y1, rod.x2, rod.y2);
+        }
+    }
+    // the param is read at the RoD's time: animated (the fake host's rate), its value at time 1 is not getValue()'s
+    {
+        OfxRectD rods[2]; // at time 0: unchecked, checked
+        for (int e = 0; e < 2; ++e) {
+            Instance in(false, false, 0, e);
+            in.setBool(kParamFilterBlackOutside, false);
+            in.plugin->inverse = transforms[0].H;
+            rods[e] = rodOf(in);
+        }
+        for (int e = 0; e < 2; ++e) {
+            // unchecked at time 0 and checked at time 1, or the reverse
+            Instance in(false, false, 0, e);
+            in.setBool(kParamFilterBlackOutside, false);
+            in.mock.params.params[kParamTransform3x3ExtendEdges]->rate = V{e ? -1. : 1.};
+            in.plugin->inverse = transforms[0].H;
+            const OfxRectD rod = rodOf(in, 1.);
+            ++gChecks;
+            if ( !sameRect(rod, rods[1 - e]) ) {
+                ++gFailures;
+                std::printf("FAIL extend edges, animated: %s at time 1, the RoD (%g %g %g %g) is not (%g %g %g %g)\n",
+                            e ? "unchecked" : "checked", rod.x1, rod.y1, rod.x2, rod.y2, rods[1 - e].x1, rods[1 - e].y1,
+                            rods[1 - e].x2, rods[1 - e].y2);
+            }
+        }
+    }
+    // getTransform (the host's concatenation of the transforms) gives no transform when the RoD is extended, also in a
+    // draft render, since the host would then use the transformed RoD; it gives one otherwise
+    {
+        struct
+        {
+            const char* id;
+            int extendEdges;
+            bool blackOutside;
+            bool identity;
+            bool draft;
+            bool expected;
+        } const cases[] = {
+            { "no param", -1, false, false, false, true },
+            { "unchecked", 0, false, false, false, true },
+            { "checked", 1, false, false, false, false },
+            { "checked, draft", 1, false, false, true, false },
+            { "checked, Black Outside", 1, true, false, false, true },
+            { "checked, identity", 1, false, true, false, true },
+        };
+        for (const auto& t : cases) {
+            Instance in(false, false, 0, t.extendEdges);
+            in.setBool(kParamFilterBlackOutside, t.blackOutside);
+            in.plugin->identity = t.identity;
+            const bool gives = givesTransform(in, transforms[1].H, t.draft);
+            ++gChecks;
+            if (gives != t.expected) {
+                ++gFailures;
+                std::printf("FAIL extend edges, getTransform %s: %s a transform\n", t.id, gives ? "gives" : "doesn't give");
+            }
+        }
+    }
+    // the render of the extended RoD (renderExtended), in float and in bytes: Impulse; Cubic, Natron's default; Keys with
+    // Clamp; Lanczos4. Not a scale down: there, ofxsFilterTransformPixel gives no derivative along an axis where the
+    // centre is outside the source, so the render doesn't supersample (or prefilter) across the edge, and differs from
+    // the render of the padded source near it
+    renderExtended<float>(OFX::eFilterImpulse, false);
+    renderExtended<unsigned char>(OFX::eFilterImpulse, false);
+    for (const auto& f : { std::make_pair(OFX::eFilterCubic, false), std::make_pair(OFX::eFilterKeys, true),
+                           std::make_pair(OFX::eFilterLanczos4, false) }) {
+        renderExtended<float>(f.first, f.second);
+        renderExtended<unsigned char>(f.first, f.second);
+    }
+    // disabled while Black Outside is on
+    {
+        Instance in(false, false, 0, 0); // constructed with Black Outside on
+        SxMock::Props& props = in.mock.params.params[kParamTransform3x3ExtendEdges]->props;
+        const auto enabled = [&props]() { return props.i[kOfxParamPropEnabled][0] != 0; };
+        const bool constructedOn = enabled();
+        in.setBool(kParamFilterBlackOutside, false);
+        OFX::InstanceChangedArgs cargs;
+        cargs.reason = OFX::eChangeUserEdit;
+        cargs.time = 0.;
+        cargs.renderScale.x = cargs.renderScale.y = 1.;
+        cargs.isThumbnailRender = false;
+        in.plugin->changedParam(cargs, kParamFilterBlackOutside);
+        const bool changedOff = enabled();
+        in.setBool(kParamFilterBlackOutside, true);
+        in.plugin->changedParam(cargs, kParamFilterBlackOutside);
+        const bool changedOn = enabled();
+        in.setBool(kParamFilterBlackOutside, false);
+        in.construct(false);
+        const bool constructedOff = enabled();
+        ++gChecks;
+        if (constructedOn || !changedOff || changedOn || !constructedOff) {
+            ++gFailures;
+            std::printf("FAIL extend edges, enabled: constructed with Black Outside on %d, then off %d, on %d; constructed with it "
+                        "off %d\n", (int)constructedOn, (int)changedOff, (int)changedOn, (int)constructedOff);
+        }
+        // the constructor reads Black Outside at the timeline's time: on at time 0 (getValue), off at time 1
+        static OfxTimeLineSuiteV1 ts = { timeLineGetTime, NULL, NULL };
+        OfxTimeLineSuiteV1* const savedTimeLine = OFX::Private::gTimeLineSuite;
+        OFX::Private::gTimeLineSuite = &ts;
+        gTimeLineTime = 1.;
+        in.setBool(kParamFilterBlackOutside, true);
+        in.mock.params.params[kParamFilterBlackOutside]->rate = V{-1.};
+        in.construct(false);
+        ++gChecks;
+        if ( !enabled() ) {
+            ++gFailures;
+            std::printf("FAIL extend edges, enabled: constructed at time 1, with Black Outside off at time 1 and on at time 0, it is "
+                        "disabled\n");
+        }
+        OFX::Private::gTimeLineSuite = savedTimeLine;
+        gTimeLineTime = 0.;
+    }
+    // the describe opt-in
+    for (int optIn = 0; optIn < 2; ++optIn) {
+        SxMock::Effect mock(NULL);
+        OFX::ImageEffectDescriptor desc( mock.handle() );
+        const auto params = OFX::Transform3x3Plugin::eTransform3x3ParamsTypeMotionBlur;
+        if (optIn) {
+            OFX::Transform3x3DescribeInContextEnd(desc, OFX::eContextFilter, NULL, false, params, OFX::eTransform3x3FilteringSincPrefilter,
+                                                  OFX::eFilterDownscaleExact, false, true);
+        } else {
+            OFX::Transform3x3DescribeInContextEnd(desc, OFX::eContextFilter, NULL, false, params, OFX::eTransform3x3FilteringSincPrefilter,
+                                                  OFX::eFilterDownscaleExact);
+        }
+        const auto it = mock.params.params.find(kParamTransform3x3ExtendEdges);
+        bool ok = ( it != mock.params.params.end() ) == (optIn != 0);
+        if ( ok && optIn ) {
+            SxMock::Props& props = it->second->props;
+            ok = (it->second->type == kOfxParamTypeBoolean) && (props.i[kOfxParamPropDefault] == std::vector<int>{0}) &&
+                 (props.i[kOfxParamPropAnimates] == std::vector<int>{1}) &&
+                 (props.s[kOfxPropLabel] == std::vector<std::string>{kParamTransform3x3ExtendEdgesLabel});
+        }
+        ++gChecks;
+        if (!ok) {
+            ++gFailures;
+            std::printf("FAIL extend edges, describe %s: the param is %s\n", optIn ? "opted in" : "by default",
+                        ( it == mock.params.params.end() ) ? "not defined" : "defined, or not a Boolean off by default");
+        }
+    }
+    std::printf("extend edges: the RoD with it checked and unchecked, without the param, with Black Outside, at the identity; "
+                "the render, the enabled state and the describe opt-in\n");
     OFX::Private::gMessageSuiteV2 = saved;
     OFX::Private::gEffectSuite = savedEffectSuite;
 }
@@ -612,7 +1203,7 @@ testDescribe()
     struct
     {
         const char* id;
-        int defaultArgs; // 0: none, 1: the default only, 2: both, 3: the transitional checkbox helper (def Exact: on)
+        int defaultArgs; // 0: none, 1: the default only, 2: both
         OFX::FilterDownscaleEnum def;
         OFX::FilterDownscaleSetEnum set;
         const char* last; // the label and enum of the third option, NULL for none
@@ -626,8 +1217,6 @@ testDescribe()
         { "describe/Off-Exact Exact", 2, OFX::eFilterDownscaleExact, OFX::eFilterDownscaleSetOffExact, NULL, NULL, OFX::eFilterDownscaleExact },
         { "describe/Off-Exact Off", 2, OFX::eFilterDownscaleOff, OFX::eFilterDownscaleSetOffExact, NULL, NULL, OFX::eFilterDownscaleOff },
         { "describe/Off-Exact Feline", 2, OFX::eFilterDownscaleFeline, OFX::eFilterDownscaleSetOffExact, NULL, NULL, OFX::eFilterDownscaleExact },
-        { "describe/transitional checkbox on", 3, OFX::eFilterDownscaleExact, OFX::eFilterDownscaleSetAll, "Feline", "feline", OFX::eFilterDownscaleExact },
-        { "describe/transitional checkbox off", 3, OFX::eFilterDownscaleOff, OFX::eFilterDownscaleSetAll, "Feline", "feline", OFX::eFilterDownscaleOff },
     };
     for (const auto& c : cases) {
         SxMock::Effect mock(NULL);
@@ -636,8 +1225,6 @@ testDescribe()
             OFX::ofxsFilterDescribeParamDownscale(desc, NULL);
         } else if (c.defaultArgs == 1) {
             OFX::ofxsFilterDescribeParamDownscale(desc, NULL, c.def);
-        } else if (c.defaultArgs == 3) {
-            OFX::ofxsFilterDescribeParamPrefilter(desc, NULL, c.def == OFX::eFilterDownscaleExact);
         } else {
             OFX::ofxsFilterDescribeParamDownscale(desc, NULL, c.def, c.set);
         }
@@ -671,29 +1258,23 @@ testDescribe()
                         c.expectedDefault);
         }
     }
-    // the transitional overload of Transform3x3DescribeInContextEnd (openfx-misc master passes a bool): true is
-    // Exact, false Off; a FilterDownscaleEnum, or nothing, takes the enum overload
+    // Transform3x3DescribeInContextEnd, with the sinc filters: its default reaches the choice (Feline), and without
+    // one the choice defaults to Off
     struct
     {
         const char* id;
-        int arg; // 0: false, 1: true, 2: eFilterDownscaleFeline, 3: none
+        bool feline; // pass eFilterDownscaleFeline, else no default
         int expectedDefault;
     } const ends[] = {
-        { "describe/Transform3x3 true", 1, OFX::eFilterDownscaleExact },
-        { "describe/Transform3x3 false", 0, OFX::eFilterDownscaleOff },
-        { "describe/Transform3x3 Feline", 2, OFX::eFilterDownscaleFeline },
-        { "describe/Transform3x3 no default", 3, OFX::eFilterDownscaleOff },
+        { "describe/Transform3x3 sinc Feline", true, OFX::eFilterDownscaleFeline },
+        { "describe/Transform3x3 no default", false, OFX::eFilterDownscaleOff },
     };
     for (const auto& e : ends) {
         SxMock::Effect mock(NULL);
         OFX::ImageEffectDescriptor desc( mock.handle() );
         const auto params = OFX::Transform3x3Plugin::eTransform3x3ParamsTypeMotionBlur;
         const auto filtering = OFX::eTransform3x3FilteringSincPrefilter;
-        if (e.arg == 0) {
-            OFX::Transform3x3DescribeInContextEnd(desc, OFX::eContextFilter, NULL, false, params, filtering, false);
-        } else if (e.arg == 1) {
-            OFX::Transform3x3DescribeInContextEnd(desc, OFX::eContextFilter, NULL, false, params, filtering, true);
-        } else if (e.arg == 2) {
+        if (e.feline) {
             OFX::Transform3x3DescribeInContextEnd(desc, OFX::eContextFilter, NULL, false, params, filtering, OFX::eFilterDownscaleFeline);
         } else {
             OFX::Transform3x3DescribeInContextEnd(desc, OFX::eContextFilter, NULL, false, params, filtering);
@@ -707,8 +1288,8 @@ testDescribe()
             std::printf("FAIL %s: Downscale Filtering's default is not %d\n", e.id, e.expectedDefault);
         }
     }
-    std::printf("describe: Downscale Filtering with Off, Exact and Feline, and with Off and Exact; the transitional "
-                "checkbox helpers\n");
+    std::printf("describe: Downscale Filtering with Off, Exact and Feline, and with Off and Exact; Transform3x3 with the "
+                "sinc filters, with Feline and without a default\n");
 }
 
 } // namespace
@@ -723,6 +1304,7 @@ main()
     testByHand();
     testCases();
     testRenderUnknownFilter();
+    testExtendEdges();
     std::printf("transform3x3 roi: %d checks, %d failed\n", gChecks, gFailures);
 
     return gFailures ? 1 : 0;

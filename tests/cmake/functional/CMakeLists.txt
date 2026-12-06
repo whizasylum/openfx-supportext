@@ -11,8 +11,8 @@ add_subdirectory("${SX_SUPPORTEXT_DIR}" supportext)
 # 1. A call from the parent of add_subdirectory(SupportExt) (it failed with "unknown
 #    component THREADS", #46), with the components of a plug-in bundle that uses the
 #    transforms, generators and overlays; helpers.cpp instantiates the helpers shared
-#    with openfx-misc (#238, #239, #231), and position.cpp the header-only overlays, in
-#    one binary with those components.
+#    with openfx-misc (#238, #239, #231) and a processor built as GodRays' (#305), and
+#    position.cpp the header-only overlays, in one binary with those components.
 sx_test_module(functional_parent helpers.cpp position.cpp)
 supportext_add_sources(functional_parent COMPONENTS POSITION_INTERACT THREADS TRANSFORM3X3
                        TRANSFORM_INTERACT GENERATOR RAMP TRACKING)
@@ -110,7 +110,11 @@ add_subdirectory(otherdir)
 #    what it checks and why):
 #    - overlay_pen: the param writes of the overlays' pen logic (click, pressure-only and
 #      sub-pixel motions, drags, a tablet's second penDown, the rotation bar) (#274), and a V1 draw
-#      without an OpenGL context, which draws nothing (#325);
+#      without an OpenGL context, which draws nothing (#325), and the Ramp overlay with an unknown Type (#327); also
+#      built as functional_overlay_pen_sanitize;
+#    - points_draw: the OpenGL calls (a recorder: the program defines the gl* functions) and the
+#      DrawSuite calls (a fake DrawSuite) of PointsInteract's draws, against golden logs, and
+#      its styled points (pointStyle());
 #    - prefilter_roi: the Prefilter Downscaling RoI bound and the clamp of the taps the host
 #      didn't fetch (#281), the two-pass render of the scale-only and 90-degree transforms (bit
 #      for bit the per-pixel one, with the filter's taps and with Feline's), Feline's RoI reach, and the exact
@@ -122,25 +126,59 @@ add_subdirectory(otherdir)
 #      continuous (its probe count, its aligned and unaligned computations), and is at most 1.15 times
 #      the best Exact's RMS from a brute-force EWA for unaligned footprints. Header-only, as prefilter_roi;
 #    - transform3x3_roi: the Downscale Filtering choice (#312), and the source RoI of Transform3x3Plugin's
-#      RoI action with it (render scale, PAR, fields, Feline's reach, the canTransform rule) (#288, #292); also
-#      built as functional_transform3x3_roi_sanitize, see below;
+#      RoI action with it (render scale, PAR, fields, Feline's reach, the canTransform rule) (#288, #292), and the opt-in
+#      Extend Edges (the RoD with and without it, with Black Outside and at the identity, its render, enabled state and
+#      describe, openfx-misc#534); also built as functional_transform3x3_roi_sanitize, see below;
+#    - generator_choices: GeneratorPlugin's RoD and clip preferences with Extent and Output Components values
+#      that are not options (#327); also built as functional_generator_choices_sanitize;
 #    - matrix_rotation: ofxsMatrix2D.h's rotations are exact at the multiples of 90 degrees, and bit
 #      for bit unchanged at every other angle, as a released plug-in renders them (#296). Also built
 #      as functional_matrix_rotation_contract, with the same options as prefilter_roi_contract,
 #      since the compiler's merging of sin and cos into one sincos call is what could change the output;
 #    - filter_dispatch: ofxsFilterDispatch() selects the filter and Clamp of the plug-ins' former
 #      switches, for both filter sets (#303). Header-only, as prefilter_roi;
+#    - choice_to_enum: ofxsChoiceToEnum() converts a Choice value to an enum only if it is one of its options,
+#      and returns no value otherwise (#327). Header-only, and without the Support library;
+#    - coords_par: Coords::parOrOne() and formatToCanonical() give what the plug-ins' copies compute, bit for
+#      bit, and 1 for a PAR that is not > 0. Header-only, as prefilter_roi;
+#    - lut_exact: ofxsLut.h's unclamped sRGB functions, hueOf and the exact BT.709 Y'PbPr matrix give the
+#      standards' values, and the clamped sRGB functions are unchanged;
+#    - multiview_views: hostHasViews() and clampView() (ofxsMultiView.h) on a fake host with the multiview plane
+#      suite, the Vegas stereoscopic suite or neither;
+#    - filter_ties: ofxsNearestPixel() takes a source position within 1e-9 pixel of an edge as on the edge, and
+#      Impulse and Box give the exact source pixel of a 90-degree rotation at PAR 16/15 (openfx-misc#492).
+#      Header-only, as prefilter_roi;
+#    - mock_host: the fake host's N setters give a property exactly the values given (a Choice's options
+#      shrink with resetOptions);
 #    - multiplane_clip_prefs: MultiPlaneEffect's getClipPreferences sets the Output clip from the output
 #      plane selector, in the general context only, and never remaps the selector's source clip (#246);
+#    - multiplane_disconnected: MultiPlaneEffect's getPlaneNeeded gives the constant 0 for every channel of a
+#      disconnected clip, whatever components the host reports for it (#326);
+#    - mask_fringe_premult_invert: the Fringe of the shared mask block and the Invert of the shared (un)premult
+#      block (ofxsMaskMix.h) give the weights and quotients of openfx-misc's reference cases, and their
+#      defaults the former results; the runtime channel selector helpers of ofxsRGBAProcessing.h
+#      (openfx-misc#271); the default (un)premult of an infinite alpha, which gives a finite colour.
+#      Header-only, as prefilter_roi;
 #    - transform3x3_paths: Transform3x3Plugin's render gives the per-pixel interpolation of its kernel,
 #      mixed and masked by ofxsMaskMix, bit for bit, on every depth, masked, with Mix and motion blur (the
 #      row driver, #303), and for the transforms that take the pixel copy (#313) or the two passes (#314);
 #      the rotations with a uniform scale down (#315); Feline's lazy render of the affine transforms within
-#      1e-6 (#292). Also built as
-#      functional_transform3x3_paths_contract, with the options of prefilter_roi_contract.
+#      1e-6 (#292); Fringe on a mask, and its opt-in, and a channel selector in the render, the RoD and the RoI
+#      and in ImageBlenderMasked (openfx-misc#271). Also built as
+#      functional_transform3x3_paths_contract, with the options of prefilter_roi_contract;
+#    - vector_identity: the float RGBA vector kernel (OfxsFilterD4) gives the per-channel doubles' bytes, with
+#      this compiler's default contraction and with -ffp-contract=fast; see the comment before
+#      sx_vector_identity below;
+#    - unconnected_clips: GenericTrackerPlugin's and Transform3x3Plugin's constructors accept unconnected
+#      clips that report the components None, as at createInstance (openfx-misc#535). Built with NDEBUG
+#      undefined, the SupportExt sources too, so that their asserts run in any build type.
 sx_test_program(functional_overlay_pen overlay_pen.cpp)
 supportext_add_sources(functional_overlay_pen COMPONENTS POSITION_INTERACT TRANSFORM_INTERACT
                        RECTANGLE_INTERACT RAMP TRACKING)
+sx_test_program(functional_points_draw points_draw.cpp)
+supportext_add_sources(functional_points_draw COMPONENTS POSITION_INTERACT)
+# its gl* functions and its current OpenGL context are found by the Support library's dlsym()
+set_target_properties(functional_points_draw PROPERTIES ENABLE_EXPORTS ON)
 sx_test_program(functional_prefilter_roi prefilter_roi.cpp)
 target_include_directories(functional_prefilter_roi PRIVATE "${SX_SUPPORTEXT_DIR}")
 target_link_libraries(functional_prefilter_roi PRIVATE openfx::Support)
@@ -172,28 +210,83 @@ if(NOT MSVC)
   target_link_libraries(functional_matrix_rotation_contract PRIVATE openfx::Support) # (for its include directories)
   target_compile_options(functional_matrix_rotation_contract PRIVATE ${_sx_contract_options})
   message(STATUS "functional_matrix_rotation_contract: ${_sx_contract_options}")
+  find_package(Threads REQUIRED)
   sx_test_program(functional_transform3x3_paths_contract transform3x3_paths.cpp)
+  target_link_libraries(functional_transform3x3_paths_contract PRIVATE Threads::Threads)
   supportext_add_sources(functional_transform3x3_paths_contract COMPONENTS TRANSFORM3X3)
   target_compile_options(functional_transform3x3_paths_contract PRIVATE ${_sx_contract_options})
+endif()
+# functional_vector_identity: vector_identity.cpp, built as is (_vector) and with OFXS_FILTER_NO_D4 (_scalar)
+# with the same flags, optimised as the plug-in packages are (-O3; the Release build type with MSVC), and
+# vector_identity.cmake compares their outputs: the float RGBA vector kernel gives the per-channel doubles'
+# bytes. On x86-64 with GCC or clang (not on Windows, where ofxsFilter.h keeps GCC scalar), with -mavx and -mfma if
+# this CPU runs them (checked at every configure), so that GCC enables the vector type (__AVX__) and both builds
+# fuse multiply-adds. Also as functional_vector_identity_contract, with -ffp-contract=fast (GCC's default in GNU
+# mode; clang's default is on). The two programs are built by their _build tests and run only by the comparison.
+set(_sx_vector_options)
+if(NOT MSVC)
+  set(_sx_vector_options -O3)
+  if(NOT WIN32 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|i.86)$")
+    include(CheckCXXSourceRuns)
+    unset(SX_CPU_RUNS_AVX_FMA CACHE)
+    set(CMAKE_REQUIRED_FLAGS "-mavx -mfma")
+    check_cxx_source_runs("int main() { return __builtin_cpu_supports(\"avx\") && __builtin_cpu_supports(\"fma\") ? 0 : 1; }"
+                          SX_CPU_RUNS_AVX_FMA)
+    unset(CMAKE_REQUIRED_FLAGS)
+    if(SX_CPU_RUNS_AVX_FMA)
+      list(APPEND _sx_vector_options -mavx -mfma)
+    endif()
+  endif()
+endif()
+function(sx_vector_identity NAME)
+  foreach(_kind vector scalar)
+    # as sx_test_program, without the test that would run the program on its own
+    add_executable(${NAME}_${_kind} vector_identity.cpp)
+    target_include_directories(${NAME}_${_kind} PRIVATE "${OPENFX_DIR}/Support/Library" "${SX_COMMON_DIR}" "${SX_SUPPORTEXT_DIR}")
+    target_link_libraries(${NAME}_${_kind} PRIVATE openfx::Support)
+    target_compile_options(${NAME}_${_kind} PRIVATE ${ARGN})
+    add_test(NAME ${NAME}_${_kind}_build COMMAND "${CMAKE_COMMAND}" --build "${CMAKE_BINARY_DIR}" --target ${NAME}_${_kind})
+    set_tests_properties(${NAME}_${_kind}_build PROPERTIES RESOURCE_LOCK sx_build_tree FIXTURES_SETUP ${NAME}_${_kind})
+  endforeach()
+  target_compile_definitions(${NAME}_scalar PRIVATE OFXS_FILTER_NO_D4)
+  add_test(NAME ${NAME} COMMAND "${CMAKE_COMMAND}" "-DVECTOR=$<TARGET_FILE:${NAME}_vector>" "-DSCALAR=$<TARGET_FILE:${NAME}_scalar>"
+           "-DREQUIRE_VECTOR=${SX_REQUIRE_VECTOR_KERNEL}" -P "${CMAKE_CURRENT_SOURCE_DIR}/vector_identity.cmake")
+  set_tests_properties(${NAME} PROPERTIES FIXTURES_REQUIRED "${NAME}_vector;${NAME}_scalar")
+  message(STATUS "${NAME}: ${ARGN}")
+endfunction()
+sx_vector_identity(functional_vector_identity ${_sx_vector_options})
+if(NOT MSVC)
+  sx_vector_identity(functional_vector_identity_contract ${_sx_vector_options} -ffp-contract=fast)
 endif()
 sx_test_program(functional_prefilter_feline prefilter_feline.cpp)
 target_include_directories(functional_prefilter_feline PRIVATE "${SX_SUPPORTEXT_DIR}")
 target_link_libraries(functional_prefilter_feline PRIVATE openfx::Support)
 sx_test_program(functional_transform3x3_roi transform3x3_roi.cpp)
 supportext_add_sources(functional_transform3x3_roi COMPONENTS TRANSFORM3X3)
-# functional_transform3x3_roi_sanitize: the same program, built with -fsanitize=enum, which makes the
-# load of a FilterEnum outside its values ("invalid enum load") stop the program: its render, RoI and RoD
-# checks of an unknown Filter value (#306) then fail if Transform3x3 casts the value to FilterEnum before
-# ofxsFilterIsValid, which no other check sees (the render still fails) (#319), and its render and RoI checks
-# of an unknown Downscale Filtering value if it casts that to FilterDownscaleEnum before
-# ofxsFilterDownscaleIsValid (#312). With Clang and GCC (both
-# have -fsanitize=enum), so that the Linux job gates it; not on Windows (MSVC and clang-cl have no such
-# option, and MinGW GCC no UBSan runtime).
+# The *_sanitize programs: the same programs, built with -fsanitize=enum, which makes the load of an enum
+# outside its values ("invalid enum load") stop the program. Their checks of Choice values that are not options
+# then fail if SupportExt casts a value to its enum before checking it (ofxsChoiceToEnum), which no other check
+# sees (#319, #327):
+# - functional_transform3x3_roi_sanitize: the render, RoI and RoD with an unknown Filter (#306), Downscale
+#   Filtering (#312) or Shutter Offset;
+# - functional_overlay_pen_sanitize: the Ramp overlay with an unknown Type;
+# - functional_generator_choices_sanitize: the generator's RoD with an unknown Extent.
+# With Clang and GCC (both have -fsanitize=enum), so that the Linux job gates them; not on Windows (MSVC and
+# clang-cl have no such option, and MinGW GCC no UBSan runtime).
+sx_test_program(functional_generator_choices generator_choices.cpp)
+supportext_add_sources(functional_generator_choices COMPONENTS GENERATOR)
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU" AND NOT WIN32)
   sx_test_program(functional_transform3x3_roi_sanitize transform3x3_roi.cpp)
   supportext_add_sources(functional_transform3x3_roi_sanitize COMPONENTS TRANSFORM3X3)
-  target_compile_options(functional_transform3x3_roi_sanitize PRIVATE -fsanitize=enum -fno-sanitize-recover=enum)
-  target_link_options(functional_transform3x3_roi_sanitize PRIVATE -fsanitize=enum)
+  sx_test_program(functional_overlay_pen_sanitize overlay_pen.cpp)
+  supportext_add_sources(functional_overlay_pen_sanitize COMPONENTS POSITION_INTERACT TRANSFORM_INTERACT
+                         RECTANGLE_INTERACT RAMP TRACKING)
+  sx_test_program(functional_generator_choices_sanitize generator_choices.cpp)
+  supportext_add_sources(functional_generator_choices_sanitize COMPONENTS GENERATOR)
+  foreach(_t functional_transform3x3_roi_sanitize functional_overlay_pen_sanitize functional_generator_choices_sanitize)
+    target_compile_options(${_t} PRIVATE -fsanitize=enum -fno-sanitize-recover=enum)
+    target_link_options(${_t} PRIVATE -fsanitize=enum)
+  endforeach()
 endif()
 sx_test_program(functional_matrix_rotation matrix_rotation.cpp)
 target_include_directories(functional_matrix_rotation PRIVATE "${SX_SUPPORTEXT_DIR}")
@@ -201,10 +294,35 @@ target_link_libraries(functional_matrix_rotation PRIVATE openfx::Support) # (for
 sx_test_program(functional_filter_dispatch filter_dispatch.cpp)
 target_include_directories(functional_filter_dispatch PRIVATE "${SX_SUPPORTEXT_DIR}")
 target_link_libraries(functional_filter_dispatch PRIVATE openfx::Support)
+sx_test_program(functional_choice_to_enum choice_to_enum.cpp)
+target_include_directories(functional_choice_to_enum PRIVATE "${SX_SUPPORTEXT_DIR}")
+sx_test_program(functional_coords_par coords_par.cpp)
+target_include_directories(functional_coords_par PRIVATE "${SX_SUPPORTEXT_DIR}")
+target_link_libraries(functional_coords_par PRIVATE openfx::Support) # (for its include directories)
+sx_test_program(functional_lut_exact lut_exact.cpp)
+supportext_add_sources(functional_lut_exact COMPONENTS LUT)
+sx_test_program(functional_multiview_views multiview_views.cpp)
+supportext_add_sources(functional_multiview_views) # header-only: the include directories and openfx::Support
+sx_test_program(functional_filter_ties filter_ties.cpp)
+target_include_directories(functional_filter_ties PRIVATE "${SX_SUPPORTEXT_DIR}")
+target_link_libraries(functional_filter_ties PRIVATE openfx::Support)
+sx_test_program(functional_mask_fringe_premult_invert mask_fringe_premult_invert.cpp)
+target_include_directories(functional_mask_fringe_premult_invert PRIVATE "${SX_SUPPORTEXT_DIR}")
+target_link_libraries(functional_mask_fringe_premult_invert PRIVATE openfx::Support)
+sx_test_program(functional_mock_host mock_host.cpp)
+target_link_libraries(functional_mock_host PRIVATE openfx::Support)
 sx_test_program(functional_multiplane_clip_prefs multiplane_clip_prefs.cpp)
 supportext_add_sources(functional_multiplane_clip_prefs COMPONENTS MULTIPLANE)
+sx_test_program(functional_multiplane_disconnected multiplane_disconnected.cpp)
+supportext_add_sources(functional_multiplane_disconnected COMPONENTS MULTIPLANE)
 sx_test_program(functional_transform3x3_paths transform3x3_paths.cpp)
 supportext_add_sources(functional_transform3x3_paths COMPONENTS TRANSFORM3X3)
+sx_test_program(functional_unconnected_clips unconnected_clips.cpp)
+supportext_add_sources(functional_unconnected_clips COMPONENTS TRACKING TRANSFORM3X3)
+target_compile_options(functional_unconnected_clips PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/UNDEBUG,-UNDEBUG>)
+# the threads case runs the fake host's std::thread suite (SxMock::setThreads)
+find_package(Threads REQUIRED)
+target_link_libraries(functional_transform3x3_paths PRIVATE Threads::Threads)
 
 # 8. Every module that is a plug-in (it exports the OFX entry points of the Support library) is
 #    unloaded by dlclose() and has no thread-local storage, which macOS never unloads: openfx's
