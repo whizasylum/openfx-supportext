@@ -2267,7 +2267,8 @@ constexpr int kOfxsFilterRowsTable = 64;
 // scaled (one pixel apart). Nuke corrects its table for it, and so does this one: the entry within half a
 // pixel of the sample (-32 < entry <= 32) is 1 minus the other entries one pixel apart (measured on Nuke 15.2
 // with Lanczos4, Lanczos6 and Sinc4: the weights are its, to 5 decimals). The other filters sum to 1 as they
-// are. The table is built at the first use.
+// are. Mitchell is read with B = C = 0.33, as Nuke does (1 / 3 in the other options: measured, its
+// kernel is 0.89 at 0 and 0.055 at 1, not 8 / 9 and 1 / 18). The table is built at the first use.
 template <FilterEnum filter>
 double
 ofxsFilterRowsKernel(int entry)
@@ -2281,7 +2282,8 @@ ofxsFilterRowsKernel(int entry)
         Table()
         {
             for (int e = -R * N; e <= R * N; ++e) {
-                k[e + R * N] = ofxsFilterKernel(filter, (double)e / N);
+                k[e + R * N] = (filter == eFilterMitchell) ? ofxsFilterBCKernel(0.33, 0.33, (double)e / N)
+                               : ofxsFilterKernel(filter, (double)e / N);
             }
             if ( (filter == eFilterLanczos4) || (filter == eFilterLanczos6) || (filter == eFilterSinc4) ) {
                 for (int e = -N / 2 + 1; e <= N / 2; ++e) {
@@ -2321,7 +2323,8 @@ ofxsFilterRowsTaps(double f,
     const int n = (std::min)( ofxsFloorToPixel(f + reach - 0.5) + 1 - i1 + 1, kOfxsFilterPrefilterMaxTaps );
     double sum = 0.;
     for (int i = 0; i < n; ++i) {
-        const double entry = std::floor( (i1 + i + 0.5 - f) * entries + 0.5 );
+        // a tie (a tap half an entry away) goes to the lower entry, as measured
+        const double entry = std::ceil( (i1 + i + 0.5 - f) * entries - 0.5 );
         taps->k[i] = (std::abs(entry) <= 3. * kOfxsFilterRowsTable) ? ofxsFilterRowsKernel<filter>( (int)entry ) : 0.;
         sum += taps->k[i];
     }
