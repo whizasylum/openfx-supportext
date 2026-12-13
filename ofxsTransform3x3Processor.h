@@ -345,9 +345,13 @@ transform3x3InterpolateRow(const Transform3x3Sampling& s,
     OfxsFilterRowsCross rowCross;
     const OfxsFilterRowsCross* cross = ( s.rows && s.srcImg &&
                                          ofxsFilterRowsCrossOfRow(H, y, s.srcImg->getRegionOfDefinition(), s.rowsFormat, s.format, &rowCross) ) ? &rowCross : NULL;
+    // the fork: in perspective, with Black Outside, Rows is black beyond the pixels of the row that the reference
+    // renders (upstream keeps its antialiased edge there)
+    const bool span = s.rows && s.blackOutside && rowCross.span;
     for (int x = x1; x < x2; ++x, pixels += nComponents) {
         double fx, fy, J[4];
-        bool ok = s.srcImg && ofxsFilterTransformPixel(H, x, y, jacobianBounds, jacobianBlackOutside, &fx, &fy, J);
+        bool ok = s.srcImg && !( span && ( (x < rowCross.x1) || (x >= rowCross.x2) ) ) &&
+                  ofxsFilterTransformPixel(H, x, y, jacobianBounds, jacobianBlackOutside, &fx, &fy, J);
         if ( ok && edgeCut && !ofxsFilterEdgeCovers(rule, x, y, fx, fy, J) ) {
             // beyond the edge: black where it is scaled down (the widened filter gives 0), else the plain filter, as before
             // the edge; Rows keeps its own filter there, with the derivatives (along the rotated row), as at every pixel

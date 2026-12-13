@@ -538,6 +538,11 @@ options, all eight neighbours get a part.
     the lowest and highest x of its part inside the source RoD grown by one
     pixel. When the reference's output box (the image of that grown RoD)
     passes the format on the right, both are kept inside the format;
+  - **fork only (wa/studio):** with Black Outside, the pixels of the row before
+    pL and after pR are black, and so is a row that misses the grown source
+    RoD (before the format cuts pL and pR), as in the reference's renders (226
+    of the 228 rows of a pin with Keys). Upstream keeps its antialiased edge
+    there;
   - wL and wR are |Jyy| at the centres of pL and pR;
   - the reference filters a buffer of source columns [A, B]: A is
     round(u(pL) − 2 max(1, dL)) − 1 and B is round(u(pR) + 2 max(1, dR)) + 1,

@@ -2834,6 +2834,9 @@ struct OfxsFilterRowsCross
     double wR = 1.; // the width at its last pixel
     int first = 0; // the source column that has wL
     int count = 1; // the columns from wL to wR
+    bool span = false; // x1 and x2 are set (whether on or not)
+    int x1 = 0; // the pixels of the row that the reference renders, [x1, x2): the fork makes the others black with
+    int x2 = 0; // Black Outside (transform3x3InterpolateRow), where upstream keeps its antialiased edge
 
     // between wL and wR: the columns before the first one and after the last one have the width of that end, so that
     // no width is beyond those of the row's ends (the source RoI is sized for them, ofxsFilterRowsWidthsRegion)
@@ -3192,6 +3195,7 @@ ofxsFilterRowsCrossOfRow(const OFX::Matrix3x3& H,
                          OfxsFilterRowsCross* cross)
 {
     cross->on = false;
+    cross->span = false;
     const double g = H(2,0), h = H(2,1);
     if ( ( (g == 0.) && (h == 0.) ) || (rod.x1 >= rod.x2) || (rod.y1 >= rod.y2) ) {
         return false;
@@ -3236,9 +3240,16 @@ ofxsFilterRowsCrossOfRow(const OFX::Matrix3x3& H,
             }
         }
     }
+    // the reference renders the pixels from pL to pR, before the format cuts them (an empty span for a row that
+    // misses the source)
+    cross->span = true;
     if ( !(xlo <= xhi) ) {
+        cross->x1 = cross->x2 = 0;
+
         return false;
     }
+    cross->x1 = (int)std::floor( (std::max)(xlo, -reach) );
+    cross->x2 = (xhi >= reach) ? INT_MAX : (int)std::floor(xhi) + 1;
     OfxRectI box = {0, 0, 0, 0};
     const bool boxed = ofxsFilterRowsReferenceBox(H, rod, &box);
     const bool past = hasFormat && ( !boxed || (box.x2 > format.x2) );

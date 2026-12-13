@@ -533,6 +533,20 @@ testCross()
         const OFX::Matrix3x3 H(r.h[0], r.h[1], r.h[2], r.h[3], r.h[4], r.h[5], r.h[6], r.h[7], r.h[8]);
         check(!OFX::ofxsFilterRowsCrossOfRow(H, 14, none, true, box, &cross) && !cross.on, "no widths of an empty source", 0);
         check(!OFX::ofxsFilterRowsCrossOfRow(H, 200, box, true, box, &cross) && !cross.on, "no widths of a row outside the source", 0);
+        check(cross.span && (cross.x1 >= cross.x2), "a row outside the source renders no pixel", 0);
+    }
+    // The fork (wa/studio): the pixels of a row that the reference renders, [x1, x2): the pixels that are not 0 on
+    // its render of a 640 x 360 checker through a corner pin, with a filter that has negative lobes (Keys)
+    {
+        const OFX::Matrix3x3 H(0.834468578393604, 0.03692338842449573, -50.88042924895514, -0.1321363932734379, 1.3213639327343791, -21.14182292375007,
+                               -0.0013301984211737383, -0.00040442221872948763, 1.0);
+        const OfxRectI box = {0, 0, 640, 360};
+        const int spans[][3] = { { 21, 58, 67 }, { 22, 58, 77 }, { 40, 58, 255 }, { 90, 55, 395 }, { 150, 53, 384 }, { 200, 51, 255 }, { 235, 49, 108 }, { 246, 49, 61 } };
+        for (const int* sp : spans) {
+            OFX::OfxsFilterRowsCross cross;
+            OFX::ofxsFilterRowsCrossOfRow(H, sp[0], box, true, box, &cross);
+            check(cross.span && (cross.x1 == sp[1]) && (cross.x2 == sp[2]), "the pixels of a row that the reference renders", sp[0]);
+        }
     }
 }
 
