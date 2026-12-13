@@ -269,9 +269,11 @@ transform3x3InterpolateRow(const Transform3x3Sampling& s,
     OfxsFilterRowsCross rowCross;
     const OfxsFilterRowsCross* cross = ( s.rows && s.srcImg && !rowOutside &&
                                          ofxsFilterRowsCrossOfRow(H, y, s.srcImg->getRegionOfDefinition(), s.rowsFormat, s.format, &rowCross) ) ? &rowCross : NULL;
+    // in perspective, with Black Outside: black beyond the pixels of the row that the reference renders
+    const bool span = cut && !rowOutside && rowCross.span;
     for (int x = x1; x < x2; ++x, pixels += nComponents) {
         double fx, fy, J[4];
-        if ( !s.srcImg || rowOutside || ( cut && ( (x < box.x1) || (x >= box.x2) ) ) ||
+        if ( !s.srcImg || rowOutside || ( cut && ( (x < box.x1) || (x >= box.x2) ) ) || ( span && ( (x < rowCross.x1) || (x >= rowCross.x2) ) ) ||
              !ofxsFilterTransformPixel(H, x, y, jacobianBounds, jacobianBlackOutside, &fx, &fy, J) ) {
             // the back-transformed point is at infinity (==0) or behind the camera (<0), or Rows' black
             for (int c = 0; c < nComponents; ++c) {

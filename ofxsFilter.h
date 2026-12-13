@@ -2397,6 +2397,9 @@ struct OfxsFilterRowsCross
     double wR = 1.; // the width at its last pixel
     int first = 0; // the source column that has wL
     int count = 1; // the columns from wL to wR
+    bool span = false; // x1 and x2 are set (whether on or not)
+    int x1 = 0; // the pixels of the row that the reference renders, [x1, x2): the others are black with Black Outside
+    int x2 = 0;
 
     double width(int column) const
     {
@@ -2618,6 +2621,8 @@ ofxsFilterRowsOutputBox(const OFX::Matrix3x3& H,
 // - The row is the strip [y, y + 1] of the output. pL and pR are the pixels of the lowest and highest x of its
 //   part inside the source RoD grown by one pixel. When the output box (ofxsFilterRowsOutputBox) passes the
 //   format on the right, both are kept inside the format.
+//   The reference renders the pixels from pL to pR, before the format cuts them (cross->x1, x2, set with
+//   cross->span whenever H has perspective, an empty span for a row that misses the source).
 // - wL and wR are |Jyy| at the centres of pL and pR.
 // - The reference filters a buffer of source columns [A, B]: two output pixels of source (one source pixel at
 //   least each) beyond the centres of pL and pR, and one column more. The width of a column is the line from
@@ -2632,6 +2637,7 @@ ofxsFilterRowsCrossOfRow(const OFX::Matrix3x3& H,
                          OfxsFilterRowsCross* cross)
 {
     cross->on = false;
+    cross->span = false;
     const double g = H(2,0), h = H(2,1);
     if ( ( (g == 0.) && (h == 0.) ) || (rod.x1 >= rod.x2) || (rod.y1 >= rod.y2) ) {
         return false;
@@ -2652,11 +2658,15 @@ ofxsFilterRowsCrossOfRow(const OFX::Matrix3x3& H,
             if (den != 0.) {
                 const double x = (v * w0 - H(r,1) * yy - H(r,2)) / den;
                 if ( (x > -reach) && (x < reach) ) {
-                    cuts[n++] = x;
+                    // kept sorted
+                    int i = n++;
+                    for (; (i > 0) && (cuts[i - 1] > x); --i) {
+                        cuts[i] = cuts[i - 1];
+                    }
+                    cuts[i] = x;
                 }
             }
         }
-        std::sort(cuts, cuts + n);
         cuts[n] = reach;
         for (int i = 0; i < n; ++i) {
             const double mid = 0.5 * ( cuts[i] + (std::min)(cuts[i + 1], cuts[i] + 4.) );
@@ -2672,9 +2682,14 @@ ofxsFilterRowsCrossOfRow(const OFX::Matrix3x3& H,
             }
         }
     }
+    cross->span = true;
     if ( !(xlo <= xhi) ) {
+        cross->x1 = cross->x2 = 0;
+
         return false;
     }
+    cross->x1 = (int)std::floor( (std::max)(xlo, -reach) );
+    cross->x2 = (xhi >= reach) ? INT_MAX : (int)std::floor(xhi) + 1;
     OfxRectI box = {0, 0, 0, 0};
     const bool boxed = ofxsFilterRowsOutputBox(H, rod, &box);
     const bool past = hasFormat && ( !boxed || (box.x2 > format.x2) );

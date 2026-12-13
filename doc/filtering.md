@@ -213,6 +213,10 @@ options, all eight neighbours get a part.
     the lowest and highest x of its part inside the source RoD grown by one
     pixel. When the output box passes the format on the right, both are kept
     inside the format;
+  - with Black Outside, the pixels of the row before pL and after pR are
+    black, and so is a row that misses the grown source RoD (before the
+    format cuts pL and pR). The negative lobes of a filter do not show
+    beyond them;
   - wL and wR are |Jyy| at the centres of pL and pR;
   - the reference filters a buffer of source columns [A, B]: A is
     round(u(pL) − 2 max(1, dL)) − 1 and B is round(u(pR) + 2 max(1, dR)) + 1,
@@ -252,8 +256,10 @@ pixel in every source column for about 60 % of the rows and all but one
 column for 80 %; on a checker through four pins, 92 to 97 % of the pixels are within
 1e-4 of the reference (20 to 62 % with |Jyy| at each pixel), the others at most
 0.03 away, at isolated pixels. Not measured: rows that follow the columns of
-the source in perspective. `functional_prefilter_rows` checks four measured
-rows.
+the source in perspective. The pixels from pL to pR are the ones that are not 0 in the reference's
+render of a checker with Keys, on 226 of the 228 rows of a pin (one pixel
+more on the other two). `functional_prefilter_rows` checks four measured
+rows and eight of these spans.
 
 **What each rule explains.** Each rule is needed to match the reference host
 on the compatibility cases of openfx-misc. The table gives the largest
