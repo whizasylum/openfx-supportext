@@ -72,6 +72,8 @@ protected:
     bool _extendEdges; // Extend Edges: each output row repeats the ends of its span of the source (setExtendEdges)
     OfxRectD _extendEdgesSource; // the source RoD, in source pixel coordinates
     double _extendEdgesPixelsY; // source pixels per full-resolution source pixel in y (render scale and field)
+    bool _rowsFormat; // setRowsFormat was called
+    OfxRectI _rowsFormatBox; // the output format in pixels (Rows in perspective)
 
 public:
 
@@ -98,7 +100,18 @@ public:
         , _extendEdges(false)
         , _extendEdgesSource{0., 0., 0., 0.}
         , _extendEdgesPixelsY(1.)
+        , _rowsFormat(false)
+        , _rowsFormatBox{0, 0, 0, 0}
     {
+    }
+
+    // The output format in pixels of the render, for Downscale Filtering's Rows in perspective: the reference sizes
+    // its filter across a row from the ends of the row, which the format cuts when the output passes it
+    // (ofxsFilterRowsCrossOfRow). Without it the output is taken to fit the format.
+    void setRowsFormat(const OfxRectI& format)
+    {
+        _rowsFormat = (format.x1 < format.x2) && (format.y1 < format.y2);
+        _rowsFormatBox = format;
     }
 
     // Extend Edges (Transform3x3Plugin), when the render has one transform (no motion blur, or a transform that doesn't
@@ -202,6 +215,8 @@ struct Transform3x3Sampling
     bool feline = false; // with prefilter: Feline (ofxsFilterInterpolate2DFeline) instead
     OfxsFilterFelineGaussCache* felineCache = NULL; // Feline's Gaussian, kept by the caller (one per thread), or NULL
     bool rows = false; // along the rows of the output (ofxsFilterInterpolate2DRows) instead of all the above
+    bool rowsFormat = false; // with rows: format is set (setRowsFormat)
+    OfxRectI format = {0, 0, 0, 0}; // the output format in pixels: Rows in perspective depends on it (ofxsFilterRowsCrossOfRow)
 };
 
 // The interpolation of transform3x3InterpolateRow at the source position (fx, fy), with the derivatives J
@@ -211,10 +226,11 @@ transform3x3Interpolate(const Transform3x3Sampling& s,
                         double fx,
                         double fy,
                         const double J[4],
-                        float* pix)
+                        float* pix,
+                        const OfxsFilterRowsCross* cross = NULL)
 {
     if (s.rows) {
-        ofxsFilterInterpolate2DRows<PIX, nComponents, filter, clamp>(fx, fy, J[0], J[1], J[2], J[3], s.srcImg, s.blackOutside, pix);
+        ofxsFilterInterpolate2DRows<PIX, nComponents, filter, clamp>(fx, fy, J[0], J[1], J[2], J[3], s.srcImg, s.blackOutside, pix, cross);
     } else if constexpr (filter == eFilterImpulse) {
         ofxsFilterInterpolate2D<PIX, nComponents, filter, clamp>(fx, fy, s.srcImg, s.blackOutside, pix);
     } else if (s.prefilter && s.feline) {
@@ -249,6 +265,10 @@ transform3x3InterpolateRow(const Transform3x3Sampling& s,
     OfxRectI box;
     const bool cut = s.rows && s.blackOutside && s.srcImg && ofxsFilterRowsOutputBox(H, s.srcImg->getRegionOfDefinition(), &box);
     const bool rowOutside = cut && ( (y < box.y1) || (y >= box.y2) );
+    // Rows in perspective: the widths across this row (ofxsFilterRowsCrossOfRow)
+    OfxsFilterRowsCross rowCross;
+    const OfxsFilterRowsCross* cross = ( s.rows && s.srcImg && !rowOutside &&
+                                         ofxsFilterRowsCrossOfRow(H, y, s.srcImg->getRegionOfDefinition(), s.rowsFormat, s.format, &rowCross) ) ? &rowCross : NULL;
     for (int x = x1; x < x2; ++x, pixels += nComponents) {
         double fx, fy, J[4];
         if ( !s.srcImg || rowOutside || ( cut && ( (x < box.x1) || (x >= box.x2) ) ) ||
@@ -259,12 +279,12 @@ transform3x3InterpolateRow(const Transform3x3Sampling& s,
             }
         } else if constexpr ( ofxsFilterUsesClamp(filter) ) {
             if (s.clamp) {
-                transform3x3Interpolate<PIX, nComponents, filter, true>(s, fx, fy, J, pixels);
+                transform3x3Interpolate<PIX, nComponents, filter, true>(s, fx, fy, J, pixels, cross);
             } else {
-                transform3x3Interpolate<PIX, nComponents, filter, false>(s, fx, fy, J, pixels);
+                transform3x3Interpolate<PIX, nComponents, filter, false>(s, fx, fy, J, pixels, cross);
             }
         } else {
-            transform3x3Interpolate<PIX, nComponents, filter, false>(s, fx, fy, J, pixels);
+            transform3x3Interpolate<PIX, nComponents, filter, false>(s, fx, fy, J, pixels, cross);
         }
     }
 }
@@ -1075,6 +1095,8 @@ private:
         Transform3x3Sampling s{ _srcImg, _srcImg ? _srcImg->getBounds() : OfxRectI{0, 0, 0, 0}, _blackOutside, _prefilter, _clamp,
                                 _downscale == eFilterDownscaleFeline };
         s.rows = (_downscale == eFilterDownscaleRows);
+        s.rowsFormat = _rowsFormat;
+        s.format = _rowsFormatBox;
 
         return s;
     }

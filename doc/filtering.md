@@ -205,6 +205,29 @@ options, all eight neighbours get a part.
   (`ofxsFilterRowsOutputBox`). Without that rule, the widened filters of a
   picture scaled down would give its outermost output pixels a faint edge
   where the reference is black.
+- In perspective (a corner pin, a card), when the row follows the rows of the
+  source, the width across the row is not |Jyy| at each pixel: it is a
+  straight line per source column between the widths of the two ends of the
+  output row (`ofxsFilterRowsCrossOfRow`, once per output row):
+  - the row is the strip [y, y + 1] of the output; pL and pR are the pixels of
+    the lowest and highest x of its part inside the source RoD grown by one
+    pixel. When the output box passes the format on the right, both are kept
+    inside the format;
+  - wL and wR are |Jyy| at the centres of pL and pR;
+  - the reference filters a buffer of source columns [A, B]: A is
+    round(u(pL) − 2 max(1, dL)) − 1 and B is round(u(pR) + 2 max(1, dR)) + 1,
+    with u the source x at a pixel centre and dL, dR the source step between
+    two output pixels at each end;
+  - the source column c has the width wL + (wR − wL) (c − O) / (B − A),
+    clamped as the others, O being the first column of the buffer that
+    exists: A, the first column of the source RoD, or the first column that
+    the output cut at the format needs, whichever is greatest.
+
+  Rows without perspective, rows that follow the columns of the source, and
+  rows for which this is not defined (behind the camera at one end) keep
+  |Jyy| at each pixel. The plug-in gives the project format
+  (`Transform3x3ProcessorBase::setRowsFormat`); without it the output is
+  taken to fit the format.
 - Impulse is the nearest pixel along the row, then, in its column, the
   nearest pixel on the line. Box is supersampled where the image is scaled
   down, as with the other options (the reference has no Box).
@@ -219,6 +242,18 @@ output pixels beyond the image of the source's edge, s the scale). The test
 `functional_rows_reference` compares Rows with 28 of these renders (ramps and
 a white pixel, every filter, the edges, and the pixel aspect ratio 16/15),
 within 1e-5.
+
+The widths in perspective come from one white source pixel at a time through
+the reference's corner pin (some 200 rows of 30 matrices: keystones in x, in y
+and both, with shear, rotation and translation, sources with and without a
+black border, output boxes inside and past the format), the filter across the
+row fitted to each output column. The rule gives the measured entries per
+pixel in every source column for about 60 % of the rows and all but one
+column for 80 %; on a checker through four pins, 92 to 97 % of the pixels are within
+1e-4 of the reference (20 to 62 % with |Jyy| at each pixel), the others at most
+0.03 away, at isolated pixels. Not measured: rows that follow the columns of
+the source in perspective. `functional_prefilter_rows` checks four measured
+rows.
 
 **What each rule explains.** Each rule is needed to match the reference host
 on the compatibility cases of openfx-misc. The table gives the largest

@@ -489,6 +489,20 @@ Transform3x3Plugin::setupAndProcess(Transform3x3ProcessorBase &processor,
                         mix);
     // Off in draft renders
     processor.setDownscale(args.renderQualityDraft ? eFilterDownscaleOff : getDownscale(time));
+    try {
+        // the project format in the pixels of the render, for Rows in perspective (a host may not have one)
+        const OfxPointD size = getProjectSize();
+        const OfxPointD offset = getProjectOffset();
+        const double par = _dstClip->getPixelAspectRatio();
+        const double sx = args.renderScale.x / ( (par > 0.) ? par : 1. );
+        const double sy = ( (args.fieldToRender == eFieldLower) || (args.fieldToRender == eFieldUpper) ) ? args.renderScale.y * 0.5 : args.renderScale.y;
+        if ( (size.x > 0.) && (size.y > 0.) && (size.x < 1e7) && (size.y < 1e7) ) {
+            const OfxRectI format = { (int)std::floor(offset.x * sx + 0.5), (int)std::floor(offset.y * sy + 0.5),
+                                      (int)std::floor( (offset.x + size.x) * sx + 0.5 ), (int)std::floor( (offset.y + size.y) * sy + 0.5 ) };
+            processor.setRowsFormat(format);
+        }
+    } catch (const std::exception&) {
+    }
 
     // Call the base class process member, this will call the derived templated process code
     processor.process();
