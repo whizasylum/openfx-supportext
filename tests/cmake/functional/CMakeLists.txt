@@ -132,16 +132,18 @@ add_subdirectory(otherdir)
 #    - prefilter_feline: Downscale Filtering's Feline (#292) computes its definition (within 1e-6, also
 #      rendered lazily for the affine transforms), is the chosen filter where nothing is scaled down, is
 #      continuous (its probe count, its aligned and unaligned computations), and is at most 1.15 times
-#      the best Exact's RMS from a brute-force EWA for unaligned footprints. Header-only, as prefilter_roi;
+#      the best Exact's RMS from a brute-force EWA for unaligned footprints. Header-only, as prefilter_roi, and
+#      built with -O2 (see sx_test_optimise below);
 #    - prefilter_rows: Downscale Filtering's Rows computes its definition (within 1e-6), its table (Mitchell
 #      with B = C = 1/3, the sinc-based filters corrected), sends a tie to the lower entry, reads no pixel
 #      beyond the reach of the RoI action, widens its filters beyond 16 as the reference does, and in
 #      perspective has the reference's width across four measured rows. Header-only, as prefilter_roi;
 #    - rows_reference: Rows renders as the reference host's Transform on its renders of ramps and one white pixel
 #      (rows_reference.inc: translations, scales, skews, rotations, every filter, the edges of pictures scaled down,
-#      also rotated, and the pixel aspect ratio 16/15), through transform3x3InterpolateRow, within 1e-5, but within
-#      1.5e-2 in the column of the scale scenes whose taps are on a tie in exact arithmetic and a few ulps off it in
-#      double;
+#      also rotated, and the pixel aspect ratio 16/15), through transform3x3InterpolateRow, within 1e-5; the Mitchell
+#      scenes (the reference's B = C = 0.33), the column of the scale scenes whose taps are on a tie in exact
+#      arithmetic and a few ulps off it in double, and the edges that the reference cuts are strict expected failures
+#      at 1e-5, each with a twin bound per scene (see rows_reference.cpp);
 #    - transform3x3_clamp: Clamp's eFilterClampNegative renders as the reference host's Transform's Clamp (#367), on
 #      its renders of steps with negative values and values above 1 (transform3x3_clamp_parity.h, written by
 #      tests/cmake/tools/clamp_parity_header.py), with Rows within 1e-6 at every pixel, and the other options as
@@ -174,8 +176,8 @@ add_subdirectory(otherdir)
 #      bit, and 1 for a PAR that is not > 0. Header-only, as prefilter_roi;
 #    - noise: ofxsNoise.h's hash and gradient noise give their recorded values, the 1D and 2D gradients have the
 #      reference's distributions, the noise is within its bounds, continuous, not periodic along z (at 16 or
-#      32) unless NoiseZ::periodic selects the former lattice (period 16 in 3D, 32 in 4D, values unchanged), and 0
-#      at the lattice points, fbm and turbulence with 1 octave are the noise and its absolute value, and
+#      32), and 0 at the lattice points, a NoisePeriod repeats it bit for bit (on exact grid points) along its axis only (fbm and
+#      turbulence with an integer lacunarity), fbm and turbulence with 1 octave are the noise and its absolute value, and
 #      nyquistOctaves stops after the first octave at or past the Nyquist limit. Header-only, as prefilter_roi;
 #    - lut_exact: ofxsLut.h's unclamped sRGB functions, hueOf and the exact BT.709 Y'PbPr matrix give the
 #      standards' values, and the clamped sRGB functions are unchanged;
@@ -210,14 +212,15 @@ add_subdirectory(otherdir)
 #      that ofxsMaskMixPix applies, bit for bit, for every mask, Mix and clamp (#405). Header-only, as prefilter_roi;
 #    - merge_infinite: the Merge operators of ofxsMerging.h keep an infinite input (Plus of inf is inf), and
 #      give the limit of their formula where it would make a NaN (inf - inf, inf * 0, inf / inf), each
-#      infinity being the same huge value; the HSL modes give no NaN. Header-only, as mask_fringe_premult_invert;
+#      infinity being the same huge value; the HSL modes give no NaN; MergeLimit's operator<, mergeLimitValue()
+#      and mergeLimitDot(), which the colour plug-ins use. Header-only, as mask_fringe_premult_invert;
 #    - transform3x3_paths: Transform3x3Plugin's render gives the per-pixel interpolation of its kernel,
 #      mixed and masked by ofxsMaskMix, bit for bit, on every depth, masked, with Mix and motion blur (the
 #      row driver, #303), and for the transforms that take the pixel copy (#313) or the two passes (#314);
 #      the rotations with a uniform scale down (#315); Feline's lazy render of the affine transforms within
 #      1e-6 (#292); Fringe on a mask, and its opt-in, and a channel selector in the render, the RoD and the RoI
 #      and in ImageBlenderMasked (openfx-misc#271); the mask clamp in the render, ImageBlenderMasked and
-#      PixelCopierMaskMix (#358). Also built as
+#      PixelCopierMaskMix (#358). Built with -O2 (see sx_test_optimise below). Also built as
 #      functional_transform3x3_paths_contract, with the options of prefilter_roi_contract;
 #    - vector_identity: the float RGBA vector kernel (OfxsFilterD4) gives the per-channel doubles' bytes, with
 #      this compiler's default contraction and with -ffp-contract=fast; see the comment before
@@ -317,9 +320,21 @@ sx_vector_identity(functional_vector_identity ${_sx_vector_options})
 if(NOT MSVC)
   sx_vector_identity(functional_vector_identity_contract ${_sx_vector_options} -ffp-contract=fast)
 endif()
+# sx_test_optimise(<target>): -O2 with GCC and clang, for the test programs whose unoptimised build takes minutes
+# (transform3x3_paths: 288 s at -O0, 29 s at -O2, on an Apple M-series Mac; prefilter_feline: 37 s and 5 s), with
+# the compiler's default contraction (no -ffp-contract option): clang's within a statement, as at -O0, where
+# transform3x3_paths_contract adds -ffp-contract=fast; GCC, on x86-64 without -mfma, contracts nothing, as at -O0
+# (on arm64, GCC's GNU-mode default fuses across statements at -O2, as the _contract build does). With MSVC, nothing
+# is added (ci.yml builds the tests as Release, /O2). Asserts stay on (no NDEBUG).
+function(sx_test_optimise TARGET)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(${TARGET} PRIVATE -O2)
+  endif()
+endfunction()
 sx_test_program(functional_prefilter_feline prefilter_feline.cpp)
 target_include_directories(functional_prefilter_feline PRIVATE "${SX_SUPPORTEXT_DIR}")
 target_link_libraries(functional_prefilter_feline PRIVATE openfx::Support)
+sx_test_optimise(functional_prefilter_feline)
 sx_test_program(functional_prefilter_rows prefilter_rows.cpp)
 target_include_directories(functional_prefilter_rows PRIVATE "${SX_SUPPORTEXT_DIR}")
 target_link_libraries(functional_prefilter_rows PRIVATE openfx::Support)
@@ -401,6 +416,7 @@ target_include_directories(functional_mask_from_input PRIVATE "${OPENFX_DIR}/Sup
 target_compile_definitions(functional_mask_from_input PRIVATE NDEBUG)
 sx_test_program(functional_transform3x3_paths transform3x3_paths.cpp)
 supportext_add_sources(functional_transform3x3_paths COMPONENTS TRANSFORM3X3)
+sx_test_optimise(functional_transform3x3_paths)
 sx_test_program(functional_unconnected_clips unconnected_clips.cpp)
 supportext_add_sources(functional_unconnected_clips COMPONENTS TRACKING TRANSFORM3X3)
 target_compile_options(functional_unconnected_clips PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/UNDEBUG,-UNDEBUG>)
